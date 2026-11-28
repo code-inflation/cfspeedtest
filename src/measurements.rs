@@ -71,14 +71,15 @@ pub(crate) mod transfer_columns {
     const TEST_WIDTH: usize = 9;
     const PAYLOAD_WIDTH: usize = 7;
     const LABEL_WIDTH: usize = TEST_WIDTH + 1 + PAYLOAD_WIDTH;
-    const SEPARATOR: &str = "  |  ";
+    const DIVIDER_PAD: &str = "  ";
+    const DIVIDER_WIDTH: usize = 2 * DIVIDER_PAD.len() + 1;
     pub(super) const RATE_WIDTH: usize = 8;
     const RATES_WIDTH: usize = 3 * RATE_WIDTH + 2;
     pub(crate) const SAMPLES_WIDTH: usize = 7;
-    pub(crate) const BAR_WIDTH: usize = RATES_WIDTH - 2; // brackets take two cells
-    pub(crate) const RATES_OFFSET: usize = LABEL_WIDTH + SEPARATOR.len();
-    pub(crate) const ROW_WIDTH: usize =
-        RATES_OFFSET + RATES_WIDTH + SEPARATOR.len() + SAMPLES_WIDTH;
+    // The brackets replace the pipes, so the bar also takes the inner padding.
+    pub(crate) const BAR_WIDTH: usize = RATES_WIDTH + 2 * DIVIDER_PAD.len();
+    pub(crate) const RATES_OFFSET: usize = LABEL_WIDTH + DIVIDER_WIDTH;
+    pub(crate) const ROW_WIDTH: usize = RATES_OFFSET + RATES_WIDTH + DIVIDER_WIDTH + SAMPLES_WIDTH;
 
     fn label(test: &str, payload: &str) -> String {
         format!("{test:<TEST_WIDTH$} {payload:>PAYLOAD_WIDTH$}")
@@ -91,17 +92,14 @@ pub(crate) mod transfer_columns {
         )
     }
 
-    // Each caller formats its fields before joining them: indicatif applies the
-    // live bar and sample widths at draw time, not to the template text itself.
-    pub(crate) fn row(label: &str, rates: &str, samples: &str) -> String {
-        format!("{label}{SEPARATOR}{rates}{SEPARATOR}{samples}")
+    // Indicatif applies bar and count widths when drawing, not to the template text.
+    pub(crate) fn live_row(label: &str, bar: &str, samples: &str) -> String {
+        format!("{label}{DIVIDER_PAD}[{bar}]{DIVIDER_PAD}{samples}")
     }
 
     pub(super) fn completed_row(label: &str, [avg, min, max]: [&str; 3], samples: &str) -> String {
-        row(
-            label,
-            &format!("{avg:>RATE_WIDTH$} {min:>RATE_WIDTH$} {max:>RATE_WIDTH$}"),
-            &format!("{samples:>SAMPLES_WIDTH$}"),
+        format!(
+            "{label}{DIVIDER_PAD}|{DIVIDER_PAD}{avg:>RATE_WIDTH$} {min:>RATE_WIDTH$} {max:>RATE_WIDTH$}{DIVIDER_PAD}|{DIVIDER_PAD}{samples:>SAMPLES_WIDTH$}"
         )
     }
 
@@ -516,6 +514,19 @@ mod tests {
             table.render_row(&empty, &[]),
             "Upload       1 MB  |       N/A      N/A      N/A  |      0/3\n"
         );
+    }
+
+    #[test]
+    fn live_bar_brackets_replace_table_dividers() {
+        use transfer_columns::{BAR_WIDTH, ROW_WIDTH, SAMPLES_WIDTH};
+        let label = transfer_columns::payload_label(TestType::Download, 10_000_000);
+        let bar = "-".repeat(BAR_WIDTH);
+        let row = transfer_columns::live_row(&label, &bar, &format!("{:>SAMPLES_WIDTH$}", "2/10"));
+        let header = transfer_columns::header();
+        assert_eq!(row.find('['), header.find('|'));
+        assert_eq!(row.find(']'), header.rfind('|'));
+        assert_eq!(row.len(), ROW_WIDTH);
+        assert_eq!(row.len(), header.len());
     }
 
     #[test]

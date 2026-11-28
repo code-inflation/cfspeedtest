@@ -94,9 +94,9 @@ impl Progress {
 
 fn table_progress_template() -> String {
     use transfer_columns::{BAR_WIDTH, RATES_OFFSET, SAMPLES_WIDTH};
-    let row = transfer_columns::row(
+    let row = transfer_columns::live_row(
         "{prefix}",
-        &format!("[{{bar:{BAR_WIDTH}}}]"),
+        &format!("{{bar:{BAR_WIDTH}}}"),
         &format!("{{samples:>{SAMPLES_WIDTH}}}"),
     );
     format!("{row}\n{:<RATES_OFFSET$}{{wide_msg}}", "")
