@@ -69,6 +69,36 @@ fn p1_cli_failed_latency_is_na_in_human_output() {
 }
 
 #[test]
+fn p1_cli_redirected_human_output_has_no_progress() {
+    let downloads = AtomicUsize::new(0);
+    let server = Server::new(move |path| {
+        if path == "/__down?bytes=100000" && downloads.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut response = Response::new(429, "retry");
+            response.headers.push(("Retry-After".into(), "0".into()));
+            response
+        } else {
+            Response::normal(path)
+        }
+    });
+    let output = server
+        .command(&["--nr-latency-tests", "2", "-o", "stdout"])
+        .env("TERM", "xterm")
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stdout.contains("Avg GET request latency"), "{stdout}");
+    assert!(stdout.contains("Summary Statistics"), "{stdout}");
+    assert!(stderr.contains("HTTP 429"), "{stderr}");
+    for text in [&stdout, &stderr] {
+        assert!(!text.contains(['\r', '\x1b']), "{text:?}");
+        assert!(!text.contains("retrying in"), "{text:?}");
+    }
+}
+
+#[test]
 fn p1_cli_metadata_errors_are_optional_and_explicit() {
     for (status, body, disconnect) in [
         (503, "unavailable", false),

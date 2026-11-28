@@ -66,6 +66,8 @@ Example usage:
 Example with json-pretty output:  
 [![asciicast](https://asciinema.org/a/P6IUAADtaCq3bT18GbYVHmksA.svg)](https://asciinema.org/a/P6IUAADtaCq3bT18GbYVHmksA)
 
+In human-readable mode, live progress is shown on stderr only when it is a terminal. Redirecting stdout still captures the results without the progress bar. CSV and JSON modes never draw a progress bar.
+
 ### Run limits and failures
 
 Runs have a shared 120-second measurement deadline and a 30-second cumulative retry-wait budget by default. Both limits cover the entire run, including metadata, latency, and both transfer directions. Each request is limited to the smaller of 30 seconds and the remaining run time.

@@ -107,7 +107,8 @@ fn main() -> ExitCode {
         eprintln!("Failed to install cancellation handler: {error}");
         return ExitCode::FAILURE;
     }
-    if options.output_format == OutputFormat::StdOut {
+    let human_output = options.output_format == OutputFormat::StdOut;
+    if human_output {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
     }
     let report = speed_test_with_config(client, options, config);
@@ -115,7 +116,10 @@ fn main() -> ExitCode {
         let payload = error
             .payload_size
             .map_or(String::new(), |bytes| format!(" ({bytes} bytes)"));
-        eprintln!("{}{}: {}", error.stage, payload, error.error);
+        match error.error.status_code.filter(|_| human_output) {
+            Some(code) => eprintln!("{}{}: HTTP {code}: {}", error.stage, payload, error.error),
+            None => eprintln!("{}{}: {}", error.stage, payload, error.error),
+        }
     }
     if let Some(reason) = report.stop_reason {
         eprintln!("Run stopped: {reason:?}");

@@ -2,7 +2,7 @@ use crate::measurements::format_bytes;
 use crate::measurements::log_measurements;
 use crate::measurements::Measurement;
 use crate::measurements::PayloadAttemptStats;
-use crate::progress::print_progress;
+use crate::progress::{print_progress, Progress};
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
     RunStatus, SpeedTestReport,
@@ -246,22 +246,22 @@ fn run_latency_with_control(
 ) -> LatencyReport {
     let mut report = LatencyReport::new(nr_latency_tests);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
-    for i in 0..nr_latency_tests {
+    let progress = Progress::new(output_format, nr_latency_tests, "Latency", false);
+    for _ in 0..nr_latency_tests {
         let Some(timeout) = control.request_timeout() else {
             break;
         };
-        if output_format == OutputFormat::StdOut {
-            print_progress("latency test", i + 1, nr_latency_tests);
-        }
         report.attempts += 1;
-        match test_latency_request(client, &base_url, Some(timeout)) {
+        match test_latency_request(client, &base_url, Some(timeout), Some(&progress)) {
             Ok(latency) => report.latency_measurements.push(latency),
             Err(error) => {
                 control.record("latency", None, error.clone());
                 report.errors.push(error);
             }
         }
+        progress.set_position(report.attempts);
     }
+    progress.clear();
     report.finish();
     if output_format == OutputFormat::StdOut && nr_latency_tests > 0 {
         if let Some(avg) = report.avg_latency_ms {
@@ -310,13 +310,14 @@ fn parse_latency_from_server_timing(header: &str, total_ms: f64) -> Option<f64> 
 
 /// Measure one valid latency response, retaining the cause of a failed measurement.
 pub fn try_test_latency(client: &Client) -> Result<f64, MeasurementError> {
-    test_latency_request(client, BASE_URL, None)
+    test_latency_request(client, BASE_URL, None, None)
 }
 
 fn test_latency_request(
     client: &Client,
     base_url: &str,
     timeout: Option<Duration>,
+    progress: Option<&Progress>,
 ) -> Result<f64, MeasurementError> {
     let url = format!("{base_url}/{DOWNLOAD_URL}0");
     let mut request = client.get(url);
@@ -359,12 +360,22 @@ fn test_latency_request(
             });
         }
         if !WARNED_UNKNOWN_HEADER.swap(true, Ordering::Relaxed) {
-            log::warn!("Server-Timing header format not recognized, falling back to raw RTT");
+            warn_latency_fallback(progress, "Server-Timing header format not recognized");
         }
     } else if !WARNED_NO_HEADER.swap(true, Ordering::Relaxed) {
-        log::warn!("No Server-Timing header in response, falling back to raw RTT");
+        warn_latency_fallback(progress, "No Server-Timing header in response");
     }
     Ok(total_ms)
+}
+
+fn warn_latency_fallback(progress: Option<&Progress>, reason: &str) {
+    if log::log_enabled!(log::Level::Warn) {
+        let warn = || log::warn!("{reason}, falling back to raw RTT");
+        match progress {
+            Some(progress) => progress.suspend(warn),
+            None => warn(),
+        }
+    }
 }
 
 /// Compatibility wrapper. Returns NaN on failure; prefer `try_test_latency`.
@@ -501,9 +512,14 @@ fn run_tests_with_control<S: Fn(Duration)>(
         if control.remaining().is_none() {
             break;
         }
-        let label = format!("{:?} {:<5}", test_type, format_bytes(payload_size));
         log::debug!("running tests for payload_size {payload_size}");
         let start = Instant::now();
+        let progress = Progress::new(
+            options.output_format,
+            options.nr_tests,
+            format!("{test_type:?} {}", format_bytes(payload_size)),
+            true,
+        );
 
         let mut attempts = 0;
         let mut successes = 0;
@@ -518,23 +534,23 @@ fn run_tests_with_control<S: Fn(Duration)>(
             let Some(timeout) = control.request_timeout() else {
                 break;
             };
-            if options.output_format == OutputFormat::StdOut {
-                print_progress(&label, successes, options.nr_tests);
-            }
-
             attempts += 1;
+            if retry_streak > 0 {
+                progress.set_status(|| format!("Attempt {attempts}/{max_attempts}"));
+            }
+            // Render from the outcome instead of printing fragments from the request helpers.
             let sample_outcome = match test_type {
                 TestType::Download => test_download_request(
                     client,
                     payload_size,
-                    options.output_format,
+                    OutputFormat::None,
                     &base_url,
                     Some(timeout),
                 ),
                 TestType::Upload => test_upload_request(
                     client,
                     payload_size,
-                    options.output_format,
+                    OutputFormat::None,
                     &base_url,
                     Some(timeout),
                 ),
@@ -546,13 +562,18 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     duration,
                     status_code,
                 } => {
-                    log::debug!(
-                        "{test_type:?} {} success: status={} duration={}ms throughput={mbits:.2} mbit/s",
-                        format_bytes(payload_size),
-                        status_code,
-                        duration.as_millis(),
-                    );
+                    if log::log_enabled!(log::Level::Debug) {
+                        progress.suspend(|| log::debug!(
+                            "{test_type:?} {} success: status={} duration={}ms throughput={mbits:.2} mbit/s",
+                            format_bytes(payload_size),
+                            status_code,
+                            duration.as_millis(),
+                        ));
+                    }
                     successes += 1;
+                    progress.set_position(successes);
+                    progress
+                        .set_status(|| format!("{mbits:.2} Mbit/s in {} ms", duration.as_millis()));
                     retry_streak = 0;
                     measurements.push(Measurement {
                         test_type,
@@ -584,15 +605,25 @@ fn run_tests_with_control<S: Fn(Duration)>(
                         let status = status_code
                             .map(|code| code.to_string())
                             .unwrap_or_else(|| "transport error".to_string());
-                        log::warn!(
-                            "{test_type:?} {} failed ({status}) after {}ms: {reason}. retrying in {}ms ({attempts}/{max_attempts})",
-                            format_bytes(payload_size),
-                            duration.as_millis(),
-                            delay.as_millis(),
-                        );
-                        if options.output_format == OutputFormat::StdOut {
-                            print_retry_notice(delay, attempts, max_attempts);
+                        if log::log_enabled!(log::Level::Warn) {
+                            progress.suspend(|| log::warn!(
+                                "{test_type:?} {} failed ({status}) after {}ms: {reason}. retrying in {}ms ({attempts}/{max_attempts})",
+                                format_bytes(payload_size),
+                                duration.as_millis(),
+                                delay.as_millis(),
+                            ));
                         }
+                        progress.set_status(|| {
+                            let cause = status_code.map_or_else(
+                                || "Transport error".into(),
+                                |code| format!("HTTP {}", code.as_u16()),
+                            );
+                            format!(
+                                "{cause}; retrying in {} ({attempts}/{max_attempts}){}",
+                                format_retry_delay(delay),
+                                format_retry_eta(delay),
+                            )
+                        });
                         sleep_fn(delay);
                     }
                 }
@@ -613,20 +644,19 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     let status = status_code
                         .map(|code| code.to_string())
                         .unwrap_or_else(|| "transport error".to_string());
-                    log::warn!(
-                        "{test_type:?} {} failed ({status}) after {}ms: {reason}. aborting this payload",
-                        format_bytes(payload_size),
-                        duration.as_millis(),
-                    );
+                    if log::log_enabled!(log::Level::Warn) {
+                        progress.suspend(|| log::warn!(
+                            "{test_type:?} {} failed ({status}) after {}ms: {reason}. aborting this payload",
+                            format_bytes(payload_size),
+                            duration.as_millis(),
+                        ));
+                    }
                     break;
                 }
             }
         }
 
-        if options.output_format == OutputFormat::StdOut {
-            print_progress(&label, successes, options.nr_tests);
-            stdout::print_line(format_args!(""));
-        }
+        progress.clear();
 
         payload_attempt_stats.push(PayloadAttemptStats {
             test_type,
@@ -946,15 +976,6 @@ fn print_skipped_sample(duration: Duration, status_code: StatusCode, payload_siz
         format_bytes(payload_size_bytes),
         duration.as_millis(),
         status_code
-    ));
-}
-
-fn print_retry_notice(delay: Duration, attempt: u32, max_attempts: u32) {
-    let delay_display = format_retry_delay(delay);
-    let eta_display = format_retry_eta(delay);
-    stdout::print(format_args!(
-        " retrying in {}{} ({}/{})  ",
-        delay_display, eta_display, attempt, max_attempts
     ));
 }
 

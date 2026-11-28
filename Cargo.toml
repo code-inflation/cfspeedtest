@@ -24,3 +24,4 @@ clap_complete = "4.5"
 jiff = "1.0"
 httpdate = "1.0"
 ctrlc = { version = "3.5", features = ["termination"] }
+indicatif = { version = "0.18", default-features = false, features = ["unicode-width"] }
