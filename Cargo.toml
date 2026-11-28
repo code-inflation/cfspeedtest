@@ -26,3 +26,6 @@ httpdate = "1.0"
 ctrlc = { version = "3.5", features = ["termination"] }
 console = { version = "0.16", default-features = false, features = ["std"] }
 indicatif = { version = "0.18", default-features = false, features = ["unicode-width"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+nix = { version = "0.32", features = ["term"] }

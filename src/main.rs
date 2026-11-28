@@ -69,7 +69,9 @@ fn local_address(options: &SpeedTestCLIOptions) -> Option<IpAddr> {
 }
 
 fn main() -> ExitCode {
-    env_logger::init();
+    // The CLI reports run errors separately. Keep stderr available for live
+    // progress unless the user enables diagnostic logging.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
     let cli = CliOptions::parse();
     let options = cli.options;
     let local_address = local_address(&options);

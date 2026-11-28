@@ -19,6 +19,12 @@ pub fn print_progress(name: &str, curr: u32, max: u32) {
 pub(crate) struct Progress(Option<ProgressBar>);
 
 impl Progress {
+    pub(crate) fn allows_live_output(output_format: OutputFormat) -> bool {
+        // Dependency logs can write to stderr from inside a request. Don't let a
+        // redraw move the cursor while another writer can print there.
+        output_format == OutputFormat::StdOut && log::max_level() == log::LevelFilter::Off
+    }
+
     pub(crate) fn new(
         output_format: OutputFormat,
         len: u32,
@@ -26,7 +32,7 @@ impl Progress {
         with_status: bool,
         table_label: Option<String>,
     ) -> Self {
-        if output_format != OutputFormat::StdOut || len == 0 {
+        if !Self::allows_live_output(output_format) || len == 0 {
             return Self(None);
         }
         let target = ProgressDrawTarget::stderr();
@@ -78,10 +84,11 @@ impl Progress {
         }
     }
 
-    pub(crate) fn suspend(&self, f: impl FnOnce()) {
-        match &self.0 {
-            Some(bar) => bar.suspend(f),
-            None => f(),
+    pub(crate) fn show_retry(&self, message: impl FnOnce() -> String) {
+        if let Some(bar) = &self.0 {
+            bar.set_message(message());
+            // A normal draw can be throttled, and nothing updates the bar during the wait.
+            bar.force_draw();
         }
     }
 

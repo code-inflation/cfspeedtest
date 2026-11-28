@@ -162,6 +162,7 @@ dependencies = [
  "indicatif",
  "jiff",
  "log",
+ "nix",
  "regex",
  "reqwest",
  "serde",

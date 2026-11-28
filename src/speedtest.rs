@@ -153,8 +153,8 @@ pub fn speed_test_with_config(
         output_format: options.output_format,
         disable_dynamic_max_payload_size: options.disable_dynamic_max_payload_size,
     };
-    // Keep redirected human-readable output in the end-of-run summary format.
-    let interactive = options.output_format == OutputFormat::StdOut
+    // Keep the end-of-run summary when output is redirected or logging is enabled.
+    let interactive = Progress::allows_live_output(options.output_format)
         && io::stdout().is_terminal()
         && io::stderr().is_terminal();
     let mut table = interactive.then(|| TransferTable::new(options.verbose));
@@ -262,7 +262,7 @@ fn run_latency_with_control(
             break;
         };
         report.attempts += 1;
-        match test_latency_request(client, &base_url, Some(timeout), Some(&progress)) {
+        match test_latency_request(client, &base_url, Some(timeout)) {
             Ok(latency) => report.latency_measurements.push(latency),
             Err(error) => {
                 control.record("latency", None, error.clone());
@@ -320,14 +320,13 @@ fn parse_latency_from_server_timing(header: &str, total_ms: f64) -> Option<f64> 
 
 /// Measure one valid latency response, retaining the cause of a failed measurement.
 pub fn try_test_latency(client: &Client) -> Result<f64, MeasurementError> {
-    test_latency_request(client, BASE_URL, None, None)
+    test_latency_request(client, BASE_URL, None)
 }
 
 fn test_latency_request(
     client: &Client,
     base_url: &str,
     timeout: Option<Duration>,
-    progress: Option<&Progress>,
 ) -> Result<f64, MeasurementError> {
     let url = format!("{base_url}/{DOWNLOAD_URL}0");
     let mut request = client.get(url);
@@ -370,22 +369,12 @@ fn test_latency_request(
             });
         }
         if !WARNED_UNKNOWN_HEADER.swap(true, Ordering::Relaxed) {
-            warn_latency_fallback(progress, "Server-Timing header format not recognized");
+            log::warn!("Server-Timing header format not recognized, falling back to raw RTT");
         }
     } else if !WARNED_NO_HEADER.swap(true, Ordering::Relaxed) {
-        warn_latency_fallback(progress, "No Server-Timing header in response");
+        log::warn!("No Server-Timing header in response, falling back to raw RTT");
     }
     Ok(total_ms)
-}
-
-fn warn_latency_fallback(progress: Option<&Progress>, reason: &str) {
-    if log::log_enabled!(log::Level::Warn) {
-        let warn = || log::warn!("{reason}, falling back to raw RTT");
-        match progress {
-            Some(progress) => progress.suspend(warn),
-            None => warn(),
-        }
-    }
 }
 
 /// Compatibility wrapper. Returns NaN on failure; prefer `try_test_latency`.
@@ -581,14 +570,12 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     duration,
                     status_code,
                 } => {
-                    if log::log_enabled!(log::Level::Debug) {
-                        progress.suspend(|| log::debug!(
-                            "{test_type:?} {} success: status={} duration={}ms throughput={mbits:.2} mbit/s",
-                            format_bytes(payload_size),
-                            status_code,
-                            duration.as_millis(),
-                        ));
-                    }
+                    log::debug!(
+                        "{test_type:?} {} success: status={} duration={}ms throughput={mbits:.2} mbit/s",
+                        format_bytes(payload_size),
+                        status_code,
+                        duration.as_millis(),
+                    );
                     successes += 1;
                     progress.set_position(successes);
                     progress.set_status(|| {
@@ -628,15 +615,13 @@ fn run_tests_with_control<S: Fn(Duration)>(
                         let status = status_code
                             .map(|code| code.to_string())
                             .unwrap_or_else(|| "transport error".to_string());
-                        if log::log_enabled!(log::Level::Warn) {
-                            progress.suspend(|| log::warn!(
-                                "{test_type:?} {} failed ({status}) after {}ms: {reason}. retrying in {}ms ({attempts}/{max_attempts})",
-                                format_bytes(payload_size),
-                                duration.as_millis(),
-                                delay.as_millis(),
-                            ));
-                        }
-                        progress.set_status(|| {
+                        log::warn!(
+                            "{test_type:?} {} failed ({status}) after {}ms: {reason}. retrying in {}ms ({attempts}/{max_attempts})",
+                            format_bytes(payload_size),
+                            duration.as_millis(),
+                            delay.as_millis(),
+                        );
+                        progress.show_retry(|| {
                             let cause = status_code.map_or_else(
                                 || "Transport error".into(),
                                 |code| format!("HTTP {}", code.as_u16()),
@@ -667,13 +652,11 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     let status = status_code
                         .map(|code| code.to_string())
                         .unwrap_or_else(|| "transport error".to_string());
-                    if log::log_enabled!(log::Level::Warn) {
-                        progress.suspend(|| log::warn!(
-                            "{test_type:?} {} failed ({status}) after {}ms: {reason}. aborting this payload",
-                            format_bytes(payload_size),
-                            duration.as_millis(),
-                        ));
-                    }
+                    log::warn!(
+                        "{test_type:?} {} failed ({status}) after {}ms: {reason}. aborting this payload",
+                        format_bytes(payload_size),
+                        duration.as_millis(),
+                    );
                     break;
                 }
             }

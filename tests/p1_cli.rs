@@ -1,4 +1,7 @@
 mod support;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/terminal.rs"]
+mod terminal;
 
 use serde_json::Value;
 use std::process::{Command, Output, Stdio};
