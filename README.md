@@ -29,7 +29,7 @@ Options:
   -n, --nr-tests <NR_TESTS>
           Number of test runs per payload size [default: 10]
       --nr-latency-tests <NR_LATENCY_TESTS>
-          Number of latency tests to run [default: 25]
+          Number of latency tests to run. Set to 0 to skip latency tests [default: 25]
   -m, --max-payload-size <MAX_PAYLOAD_SIZE>
           The max payload size in bytes to use [100k, 1m, 10m, 25m or 100m] [default: 25MB]
   -o, --output-format <OUTPUT_FORMAT>
