@@ -68,13 +68,12 @@ fn main() -> ExitCode {
     if options.output_format == OutputFormat::StdOut {
         println!("Starting Cloudflare speed test");
     }
-    let mut client_builder = reqwest::blocking::Client::builder()
+    let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
-        .cookie_store(true);
-    if let Some(address) = local_address {
-        client_builder = client_builder.local_address(address);
-    }
-    let client = match client_builder.build() {
+        .cookie_store(true)
+        .local_address(local_address)
+        .build()
+    {
         Ok(client) => client,
         Err(error) => {
             eprintln!("Failed to initialize HTTP client: {error}");
