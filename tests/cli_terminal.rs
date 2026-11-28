@@ -10,7 +10,10 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU16;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus};
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{finish, Response, Server};
@@ -19,10 +22,11 @@ const ROWS: u16 = 30;
 const COLUMNS: u16 = 100;
 type TerminalChunks = Vec<(Instant, Vec<u8>)>;
 
-fn terminal_run(
+fn capture_terminal(
     mut command: Command,
     log_filter: Option<&str>,
-    interrupt_when: Option<&'static str>,
+    controlling_terminal: bool,
+    mut on_output: impl FnMut(&mut File, &[u8]) + Send + 'static,
 ) -> (ExitStatus, TerminalChunks) {
     let pty = openpty(
         &Winsize {
@@ -35,14 +39,13 @@ fn terminal_run(
     )
     .unwrap();
     let slave = File::from(pty.slave);
-    if interrupt_when.is_some() {
+    if controlling_terminal {
         let mut settings = tcgetattr(&slave).unwrap();
         settings
             .local_flags
             .insert(LocalFlags::ECHO | LocalFlags::ECHOCTL | LocalFlags::ISIG);
         settings.control_chars[SpecialCharacterIndices::VINTR as usize] = 3;
         tcsetattr(&slave, SetArg::TCSANOW, &settings).unwrap();
-        command.stdin(slave.try_clone().unwrap());
         // Give the child a controlling terminal so the PTY generates SIGINT and
         // echoes ^C, just as it would when typing Ctrl+C in a shell.
         unsafe {
@@ -55,9 +58,11 @@ fn terminal_run(
             });
         }
     }
+    let initial_mode = tcgetattr(&slave).unwrap();
     command
+        .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
-        .stderr(slave)
+        .stderr(slave.try_clone().unwrap())
         .env("TERM", "xterm")
         .env("RUST_LOG_STYLE", "never");
     if let Some(filter) = log_filter {
@@ -70,8 +75,6 @@ fn terminal_run(
     let reader = thread::spawn(move || {
         let mut master = File::from(pty.master);
         let mut chunks = Vec::new();
-        let mut interrupt_when = interrupt_when;
-        let mut pending = Vec::new();
         let mut buf = [0; 4096];
         loop {
             match master.read(&mut buf) {
@@ -79,16 +82,7 @@ fn terminal_run(
                 Ok(size) => {
                     let bytes = &buf[..size];
                     chunks.push((Instant::now(), bytes.to_vec()));
-                    if let Some(marker) = interrupt_when {
-                        pending.extend_from_slice(bytes);
-                        if pending
-                            .windows(marker.len())
-                            .any(|bytes| bytes == marker.as_bytes())
-                        {
-                            master.write_all(b"\x03").unwrap();
-                            interrupt_when = None;
-                        }
-                    }
+                    on_output(&mut master, bytes);
                 }
                 Err(err) if err.raw_os_error() == Some(nix::libc::EIO) => break, // Linux PTY EOF
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -98,11 +92,18 @@ fn terminal_run(
         chunks
     });
     let output = finish(child, Duration::from_secs(8));
+    let final_mode = tcgetattr(&slave).unwrap();
+    // Compare the mode flags rather than unused/padded termios fields.
+    assert_eq!(final_mode.input_flags, initial_mode.input_flags);
+    assert_eq!(final_mode.output_flags, initial_mode.output_flags);
+    assert_eq!(final_mode.control_flags, initial_mode.control_flags);
+    assert_eq!(final_mode.local_flags, initial_mode.local_flags);
+    drop(slave);
     (output.status, reader.join().unwrap())
 }
 
 fn terminal_output(command: Command, log_filter: Option<&str>) -> TerminalChunks {
-    let (status, chunks) = terminal_run(command, log_filter, None);
+    let (status, chunks) = capture_terminal(command, log_filter, false, |_, _| {});
     assert!(status.success(), "{status}: {:?}", text(&chunks));
     chunks
 }
@@ -195,10 +196,11 @@ fn ctrl_c_replaces_the_live_row_with_one_partial_result() {
     });
     // Cancel with a live two-line display and one successful sample. The retry
     // wait keeps the display still until the terminal receives the keypress.
-    let (status, chunks) = terminal_run(
+    let (status, chunks) = capture_terminal(
         server.command(&["-o", "stdout", "-n", "3"]),
         None,
-        Some("HTTP 429; retrying in 10s"),
+        true,
+        send_keys_on_output(&[("HTTP 429; retrying in 10s", b"\x03")]),
     );
     let transcript = text(&chunks);
     assert_eq!(status.code(), Some(130), "{transcript:?}");
@@ -276,4 +278,107 @@ fn keeps_dependency_logs_and_disables_terminal_redraws() {
     assert!(!transcript.contains('\x1b'), "{transcript:?}");
     assert!(transcript.contains("Summary Statistics"), "{transcript:?}");
     assert!(!transcript.contains("Last sample:"), "{transcript:?}");
+}
+
+fn send_keys_on_output(script: &'static [(&str, &[u8])]) -> impl FnMut(&mut File, &[u8]) {
+    let mut script = script.iter();
+    let mut next = script.next();
+    let mut received = Vec::new();
+    move |terminal, bytes| {
+        let Some((marker, keys)) = next else {
+            return;
+        };
+        received.extend_from_slice(bytes);
+        if received
+            .windows(marker.len())
+            .any(|slice| slice == marker.as_bytes())
+        {
+            terminal.write_all(keys).unwrap();
+            received.clear();
+            next = script.next();
+        }
+    }
+}
+
+#[test]
+fn dashboard_can_change_views_rerun_and_restore_the_terminal() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let server = Server::new(move |path| {
+        let mut response = Response::normal(path);
+        if path == "/__down?bytes=100000" {
+            observed.fetch_add(1, Ordering::Relaxed);
+            response.delay = Duration::from_millis(120);
+        }
+        response
+    });
+    let (status, chunks) = capture_terminal(
+        // The shared fixture normally supplies an explicit output format, which
+        // conflicts with --tui. Build this command without that default.
+        dashboard_command(&server),
+        None,
+        false,
+        send_keys_on_output(&[
+            ("COMPLETE", b"\t"),
+            ("Sample distributions", b"r"),
+            ("COMPLETE", b"q"),
+        ]),
+    );
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    let transcript = text(&chunks);
+    assert!(transcript.starts_with("\x1b[?1049h"), "{transcript:?}");
+    assert!(
+        transcript.ends_with("\x1b[?1049l\x1b[?25h"),
+        "{transcript:?}"
+    );
+    assert!(!transcript.contains("Summary Statistics"));
+}
+
+#[test]
+fn dashboard_cancels_during_backoff_and_restores_the_terminal() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let server = Server::new(move |path| {
+        if path == "/__down?bytes=100000" {
+            observed.fetch_add(1, Ordering::Relaxed);
+            let mut response = Response::new(429, "");
+            response.headers.push(("Retry-After".into(), "5".into()));
+            response
+        } else {
+            Response::normal(path)
+        }
+    });
+    let (status, chunks) = capture_terminal(
+        dashboard_command(&server),
+        None,
+        false,
+        send_keys_on_output(&[("Retrying in", b"\x03")]),
+    );
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    let transcript = text(&chunks);
+    assert!(transcript.contains("HTTP 429"), "{transcript:?}");
+    assert!(
+        transcript.ends_with("\x1b[?1049l\x1b[?25h"),
+        "{transcript:?}"
+    );
+}
+
+fn dashboard_command(server: &Server) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cfspeedtest"));
+    command.args([
+        "--server",
+        &server.url,
+        "--tui",
+        "--download-only",
+        "-m",
+        "100k",
+        "-n",
+        "1",
+        "--nr-latency-tests",
+        "0",
+    ]);
+    command.env("NO_PROXY", "*").env("no_proxy", "*");
+    command
 }
