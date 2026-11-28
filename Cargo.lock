@@ -153,6 +153,7 @@ version = "2.2.2"
 dependencies = [
  "clap",
  "clap_complete",
+ "console",
  "csv",
  "ctrlc",
  "env_logger",

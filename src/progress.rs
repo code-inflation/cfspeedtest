@@ -1,4 +1,5 @@
 use crate::{stdout, OutputFormat};
+use console::{measure_text_width, Term};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::borrow::Cow;
 
@@ -31,14 +32,11 @@ impl Progress {
         if target.is_hidden() {
             return Self(None);
         }
-        // Let the bar and the potentially long retry message each fit the terminal width.
-        let template = if with_status {
-            "{prefix} {pos}/{len} [{wide_bar}]\n{wide_msg}"
-        } else {
-            "{prefix} {pos}/{len} [{wide_bar}]"
-        };
+        let label = label.into();
+        let (_, columns) = Term::stderr().size();
+        let template = progress_template(&label, len, usize::from(columns), with_status);
         let bar = ProgressBar::with_draw_target(Some(u64::from(len)), target).with_style(
-            ProgressStyle::with_template(template)
+            ProgressStyle::with_template(&template)
                 .expect("valid progress template")
                 .progress_chars("=-"),
         );
@@ -69,5 +67,45 @@ impl Progress {
         if let Some(bar) = self.0 {
             bar.finish_and_clear();
         }
+    }
+}
+
+fn progress_template(label: &str, len: u32, columns: usize, with_status: bool) -> String {
+    const MAX_BAR_WIDTH: usize = 24;
+    // Reserve enough room for both counters even once the bar reaches its target.
+    let frame_width = measure_text_width(&format!("{label} {len}/{len} []"));
+    let width = columns.saturating_sub(frame_width).min(MAX_BAR_WIDTH);
+    let mut template = "{prefix} {pos}/{len}".to_string();
+    if width > 0 {
+        template.push_str(&format!(" [{{bar:{width}}}]"));
+    }
+    if with_status {
+        template.push_str("\n{wide_msg}");
+    }
+    template
+}
+
+#[cfg(test)]
+mod tests {
+    use super::progress_template;
+
+    #[test]
+    fn bar_width_is_capped_on_wide_terminals() {
+        assert_eq!(
+            progress_template("Upload 10MB", 10, 200, true),
+            "{prefix} {pos}/{len} [{bar:24}]\n{wide_msg}"
+        );
+    }
+
+    #[test]
+    fn bar_shrinks_or_disappears_when_space_is_tight() {
+        assert_eq!(
+            progress_template("Upload 10MB", 10, 30, true),
+            "{prefix} {pos}/{len} [{bar:10}]\n{wide_msg}"
+        );
+        assert_eq!(
+            progress_template("Latency", 25, 14, false),
+            "{prefix} {pos}/{len}"
+        );
     }
 }
