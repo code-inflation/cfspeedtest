@@ -72,7 +72,7 @@ fn p1_cli_failed_latency_is_na_in_human_output() {
 fn p1_cli_redirected_human_output_has_no_progress() {
     let downloads = AtomicUsize::new(0);
     let server = Server::new(move |path| {
-        if path == "/__down?bytes=100000" && downloads.fetch_add(1, Ordering::SeqCst) == 0 {
+        if path == "/__down?bytes=100000" && downloads.fetch_add(1, Ordering::SeqCst) < 2 {
             let mut response = Response::new(429, "retry");
             response.headers.push(("Retry-After".into(), "0".into()));
             response
@@ -92,11 +92,52 @@ fn p1_cli_redirected_human_output_has_no_progress() {
     assert!(stdout.contains("Avg GET request latency"), "{stdout}");
     assert!(stdout.contains("Summary Statistics"), "{stdout}");
     assert!(!stdout.contains("Speed test results (Mbit/s)"), "{stdout}");
-    assert!(stderr.contains("HTTP 429"), "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "Run complete — all attempted sample targets met.\n  Download 100 KB: recovered on retry (1/1 samples) — 2 × HTTP 429",
+    );
     for text in [&stdout, &stderr] {
         assert!(!text.contains(['\r', '\x1b']), "{text:?}");
         assert!(!text.contains("retrying in"), "{text:?}");
     }
+}
+
+#[test]
+fn p1_cli_human_output_explains_partial_results() {
+    let downloads = AtomicUsize::new(0);
+    let server = Server::new(move |path| {
+        if path == "/__down?bytes=100000" && downloads.fetch_add(1, Ordering::SeqCst) > 0 {
+            Response::new(403, "forbidden")
+        } else {
+            Response::normal(path)
+        }
+    });
+    let output = server
+        .command(&["-n", "2", "-o", "stdout"])
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "Run partial — completed samples are shown above.\n  Download 100 KB: stopped short (1/2 samples) — HTTP 403",
+    );
+}
+
+#[test]
+fn p1_cli_clean_human_output_needs_no_outcome_heading() {
+    let server = Server::new(Response::normal);
+    let output = server
+        .command(&["-o", "stdout"])
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

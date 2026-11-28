@@ -1,3 +1,5 @@
+mod diagnostics;
+
 use cfspeedtest::run::RunConfig;
 use cfspeedtest::speedtest::speed_test_with_config;
 use cfspeedtest::stdout;
@@ -6,7 +8,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use std::error::Error;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -112,23 +114,25 @@ fn main() -> ExitCode {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
     }
     let report = speed_test_with_config(client, options, config);
-    for error in &report.errors {
-        let payload = error
-            .payload_size
-            .map_or(String::new(), |bytes| format!(" ({bytes} bytes)"));
-        match error.error.status_code.filter(|_| human_output) {
-            Some(code) => eprintln!("{}{}: HTTP {code}: {}", error.stage, payload, error.error),
-            None => eprintln!("{}{}: {}", error.stage, payload, error.error),
+    if human_output {
+        // Diagnostics are best-effort and do not change the run's exit status.
+        let _ = diagnostics::write_human(&report, io::stderr().lock());
+    } else {
+        for error in &report.errors {
+            let payload = error
+                .payload_size
+                .map_or(String::new(), |bytes| format!(" ({bytes} bytes)"));
+            eprintln!("{}{}: {}", error.stage, payload, error.error);
         }
-    }
-    if let Some(reason) = report.stop_reason {
-        eprintln!("Run stopped: {reason:?}");
-    }
-    if report.exit_code() != 0 {
-        eprintln!(
-            "Run status: {:?}; completed measurements are retained in the output",
-            report.status
-        );
+        if let Some(reason) = report.stop_reason {
+            eprintln!("Run stopped: {reason:?}");
+        }
+        if report.exit_code() != 0 {
+            eprintln!(
+                "Run status: {:?}; completed measurements are retained in the output",
+                report.status
+            );
+        }
     }
     command_exit_code(report.exit_code())
 }
