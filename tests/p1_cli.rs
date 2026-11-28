@@ -1,7 +1,7 @@
 mod support;
 
 use serde_json::Value;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -395,4 +395,92 @@ fn p1_cli_client_initialization_errors_exit_cleanly() {
     );
     assert!(stderr.contains("No CA certificates"), "{stderr}");
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn p1_cli_closed_stdout_preserves_a_successful_run() {
+    let server = Server::new(Response::normal);
+    for format in ["stdout", "json", "json-pretty", "csv"] {
+        let output = run_with_closed_stdout(&mut server.command(&["-o", format]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{format}: {stderr}");
+        assert!(
+            !stderr.contains("Failed to write to stdout"),
+            "{format}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn p1_cli_closed_stdout_preserves_a_failed_run() {
+    let server = Server::new(|path| {
+        if path.starts_with("/__down") {
+            Response::new(403, "forbidden")
+        } else {
+            Response::normal(path)
+        }
+    });
+    let output = run_with_closed_stdout(&mut server.command(&[]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Run status: Failed"), "{stderr}");
+    assert!(!stderr.contains("Failed to write to stdout"), "{stderr}");
+}
+
+#[test]
+fn p1_cli_help_version_and_completion_survive_closed_stdout() {
+    for args in [
+        &["--help"][..],
+        &["--version"],
+        &["--generate-completion", "bash"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cfspeedtest"));
+        command.args(args);
+        let output = run_with_closed_stdout(&mut command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("Failed to write to stdout"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p1_cli_unexpected_stdout_errors_exit_one_and_report_once() {
+    let server = Server::new(Response::normal);
+    let mut completion = Command::new(env!("CARGO_BIN_EXE_cfspeedtest"));
+    completion.args(["--generate-completion", "bash"]);
+    for mut command in [
+        server.command(&["-o", "stdout"]),
+        server.command(&["-o", "json"]),
+        server.command(&["-o", "json-pretty"]),
+        server.command(&["-o", "csv"]),
+        completion,
+    ] {
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = command.stdout(full).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command:?}: {stderr}");
+        assert_eq!(
+            stderr.matches("Failed to write to stdout").count(),
+            1,
+            "{command:?}: {stderr}"
+        );
+    }
+}
+
+fn run_with_closed_stdout(command: &mut Command) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = command
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    support::finish(child, Duration::from_secs(4))
 }

@@ -1,11 +1,12 @@
 use cfspeedtest::run::RunConfig;
 use cfspeedtest::speedtest::speed_test_with_config;
+use cfspeedtest::stdout;
 use cfspeedtest::{OutputFormat, SpeedTestCLIOptions};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use std::error::Error;
-use std::io;
+use std::io::Write;
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -27,8 +28,21 @@ struct CliOptions {
     max_retry_wait: u64,
 }
 
+// clap_complete's generators assume writes succeed, so render into a buffer
+// first and hand the result to the broken-pipe-aware writer.
 fn print_completions<G: clap_complete::Generator>(gen: G, cmd: &mut clap::Command) {
-    generate(gen, cmd, cmd.get_name().to_string(), &mut io::stdout());
+    let mut buffer = Vec::new();
+    generate(gen, cmd, cmd.get_name().to_string(), &mut buffer);
+    stdout::write(|stdout| stdout.write_all(&buffer));
+}
+
+/// Keep a run's exit code unless an unexpected stdout write error occurred.
+fn command_exit_code(status: u8) -> ExitCode {
+    if status == 0 && stdout::write_failed() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::from(status)
+    }
 }
 
 /// Resolve `--ipv4`/`--ipv6` into a local address, rejecting values that parse
@@ -62,12 +76,9 @@ fn main() -> ExitCode {
         let mut cmd = CliOptions::command();
         eprintln!("Generating completion script for {generator}...");
         print_completions(generator, &mut cmd);
-        return ExitCode::SUCCESS;
+        return command_exit_code(0);
     }
 
-    if options.output_format == OutputFormat::StdOut {
-        println!("Starting Cloudflare speed test");
-    }
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .cookie_store(true)
@@ -96,6 +107,9 @@ fn main() -> ExitCode {
         eprintln!("Failed to install cancellation handler: {error}");
         return ExitCode::FAILURE;
     }
+    if options.output_format == OutputFormat::StdOut {
+        stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
+    }
     let report = speed_test_with_config(client, options, config);
     for error in &report.errors {
         let payload = error
@@ -112,5 +126,5 @@ fn main() -> ExitCode {
             report.status
         );
     }
-    ExitCode::from(report.exit_code())
+    command_exit_code(report.exit_code())
 }

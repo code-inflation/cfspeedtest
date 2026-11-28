@@ -81,12 +81,12 @@ Ctrl-C stops new measurements and interrupts retry waits. An in-flight blocking 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Complete: every attempted payload reached its successful-sample target and all enabled latency probes succeeded. Payloads omitted by normal adaptive stopping do not make a run partial. |
-| 1 | Failed: no valid throughput samples were collected, or CLI initialization failed. |
+| 1 | No valid throughput samples were collected, CLI initialization failed, or an unexpected stdout write error interrupted output from an otherwise successful run. |
 | 2 | Invalid command-line arguments. |
 | 3 | Partial: some valid throughput samples exist, but a sample target was missed or a run limit stopped testing. |
 | 130 | Cancelled; any completed measurements are retained. |
 
-Metadata is optional: an unavailable or invalid trace response is reported as an error, but does not by itself make a successful measurement run fail. Failed samples that are replaced by successful retries remain in the error history without making a completed run partial. Operational diagnostics go to stderr in every CLI output mode.
+Metadata is optional: an unavailable or invalid trace response is reported as an error, but does not by itself make a successful measurement run fail. Failed samples that are replaced by successful retries remain in the error history without making a completed run partial. Operational diagnostics go to stderr in every CLI output mode. A closed stdout, as in `cfspeedtest | head`, is not treated as an error; any other stdout write failure is reported once on stderr.
 
 JSON includes `status`, `stop_reason` (`deadline`, `retry_budget`, `cancelled`, or null), and structured `errors` with stage, payload size, HTTP status when available, and reason. Missing metadata is null. `latency_measurement` is always present and includes `status`, `attempts`, `successes`, `target_samples`, and `errors`. Its summary values are null when no valid samples exist; human output uses N/A. `--nr-latency-tests 0` explicitly disables latency testing. CSV retains its throughput-only columns; use the exit code and stderr to detect failures, or JSON for the full outcome.
 
