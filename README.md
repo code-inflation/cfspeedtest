@@ -66,6 +66,8 @@ Example usage:
 Example with json-pretty output:  
 [![asciicast](https://asciinema.org/a/P6IUAADtaCq3bT18GbYVHmksA.svg)](https://asciinema.org/a/P6IUAADtaCq3bT18GbYVHmksA)
 
+In human-readable mode, live progress is shown on stderr only when it is a terminal. When both stdout and stderr are terminals, each completed transfer size adds a row to the results table. Redirecting stdout keeps the end-of-run summary instead, without progress redraws. CSV and JSON modes never draw a progress bar.
+
 ### Run limits and failures
 
 Runs have a shared 120-second measurement deadline and a 30-second cumulative retry-wait budget by default. Both limits cover the entire run, including metadata, latency, and both transfer directions. Each request is limited to the smaller of 30 seconds and the remaining run time.
@@ -86,7 +88,7 @@ Ctrl-C stops new measurements and interrupts retry waits. An in-flight blocking 
 | 3 | Partial: some valid throughput samples exist, but a sample target was missed or a run limit stopped testing. |
 | 130 | Cancelled; any completed measurements are retained. |
 
-Metadata is optional: an unavailable or invalid trace response is reported as an error, but does not by itself make a successful measurement run fail. Failed samples that are replaced by successful retries remain in the error history without making a completed run partial. Operational diagnostics go to stderr in every CLI output mode. A closed stdout, as in `cfspeedtest | head`, is not treated as an error; any other stdout write failure is reported once on stderr.
+Metadata is optional: an unavailable or invalid trace response is reported as an error, but does not by itself make a successful measurement run fail. Failed samples that are replaced by successful retries remain in the error history without making a completed run partial. Operational diagnostics go to stderr in every CLI output mode. In human-readable mode, recorded errors are grouped by stage and payload under the run outcome. A run without recorded errors does not print that heading. A closed stdout, as in `cfspeedtest | head`, is not treated as an error; any other stdout write failure is reported once on stderr.
 
 JSON includes `status`, `stop_reason` (`deadline`, `retry_budget`, `cancelled`, or null), and structured `errors` with stage, payload size, HTTP status when available, and reason. Missing metadata is null. `latency_measurement` is always present and includes `status`, `attempts`, `successes`, `target_samples`, and `errors`. Its summary values are null when no valid samples exist; human output uses N/A. `--nr-latency-tests 0` explicitly disables latency testing. CSV retains its throughput-only columns; use the exit code and stderr to detect failures, or JSON for the full outcome.
 

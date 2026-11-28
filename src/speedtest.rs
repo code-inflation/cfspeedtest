@@ -2,7 +2,8 @@ use crate::measurements::format_bytes;
 use crate::measurements::log_measurements;
 use crate::measurements::Measurement;
 use crate::measurements::PayloadAttemptStats;
-use crate::progress::print_progress;
+use crate::measurements::{transfer_columns, TransferTable};
+use crate::progress::{print_progress, Progress};
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
     RunStatus, SpeedTestReport,
@@ -17,6 +18,7 @@ use reqwest::{blocking::Client, header::RETRY_AFTER, StatusCode};
 use serde::Serialize;
 use std::{
     fmt::Display,
+    io::{self, IsTerminal},
     sync::{
         atomic::{AtomicBool, Ordering},
         LazyLock,
@@ -151,6 +153,11 @@ pub fn speed_test_with_config(
         output_format: options.output_format,
         disable_dynamic_max_payload_size: options.disable_dynamic_max_payload_size,
     };
+    // Keep the end-of-run summary when output is redirected or logging is enabled.
+    let interactive = Progress::allows_live_output(options.output_format)
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal();
+    let mut table = interactive.then(|| TransferTable::new(options.verbose));
     let mut measurements = Vec::new();
     let mut payload_attempt_stats = Vec::new();
     let cancelled = control.config.cancelled.clone();
@@ -165,6 +172,7 @@ pub fn speed_test_with_config(
                 payload_sizes.clone(),
                 retry_options,
                 &mut control,
+                table.as_mut(),
                 |delay| interruptible_sleep(delay, &cancelled),
             );
             measurements.extend(samples);
@@ -196,12 +204,14 @@ pub fn speed_test_with_config(
         payload_attempt_stats,
         errors: control.errors,
     };
-    log_measurements(
-        &report,
-        payload_sizes,
-        options.verbose,
-        options.output_format,
-    );
+    if table.is_none() {
+        log_measurements(
+            &report,
+            payload_sizes,
+            options.verbose,
+            options.output_format,
+        );
+    }
     report
 }
 
@@ -246,13 +256,11 @@ fn run_latency_with_control(
 ) -> LatencyReport {
     let mut report = LatencyReport::new(nr_latency_tests);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
-    for i in 0..nr_latency_tests {
+    let progress = Progress::new(output_format, nr_latency_tests, "Latency", false, None);
+    for _ in 0..nr_latency_tests {
         let Some(timeout) = control.request_timeout() else {
             break;
         };
-        if output_format == OutputFormat::StdOut {
-            print_progress("latency test", i + 1, nr_latency_tests);
-        }
         report.attempts += 1;
         match test_latency_request(client, &base_url, Some(timeout)) {
             Ok(latency) => report.latency_measurements.push(latency),
@@ -261,7 +269,9 @@ fn run_latency_with_control(
                 report.errors.push(error);
             }
         }
+        progress.set_position(report.attempts);
     }
+    progress.clear();
     report.finish();
     if output_format == OutputFormat::StdOut && nr_latency_tests > 0 {
         if let Some(avg) = report.avg_latency_ms {
@@ -458,6 +468,7 @@ pub fn run_tests_with_retries(
             disable_dynamic_max_payload_size,
         },
         &mut control,
+        None,
         |delay| interruptible_sleep(delay, &cancelled),
     )
 }
@@ -481,6 +492,7 @@ fn run_tests_with_sleep<S: Fn(Duration)>(
         payload_sizes,
         options,
         &mut control,
+        None,
         sleep_fn,
     )
 }
@@ -491,6 +503,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
     payload_sizes: Vec<usize>,
     options: RetryRunOptions,
     control: &mut RunControl,
+    mut table: Option<&mut TransferTable>,
     sleep_fn: S,
 ) -> (Vec<Measurement>, Vec<PayloadAttemptStats>) {
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
@@ -501,9 +514,20 @@ fn run_tests_with_control<S: Fn(Duration)>(
         if control.remaining().is_none() {
             break;
         }
-        let label = format!("{:?} {:<5}", test_type, format_bytes(payload_size));
         log::debug!("running tests for payload_size {payload_size}");
+        let first_sample = measurements.len();
+        let table_label = table.as_deref_mut().map(|table| {
+            table.start();
+            transfer_columns::payload_label(test_type, payload_size)
+        });
         let start = Instant::now();
+        let progress = Progress::new(
+            options.output_format,
+            options.nr_tests,
+            format!("{test_type:?} {}", format_bytes(payload_size)),
+            true,
+            table_label,
+        );
 
         let mut attempts = 0;
         let mut successes = 0;
@@ -518,23 +542,23 @@ fn run_tests_with_control<S: Fn(Duration)>(
             let Some(timeout) = control.request_timeout() else {
                 break;
             };
-            if options.output_format == OutputFormat::StdOut {
-                print_progress(&label, successes, options.nr_tests);
-            }
-
             attempts += 1;
+            if retry_streak > 0 {
+                progress.set_status(|| format!("> Attempt {attempts}/{max_attempts}"));
+            }
+            // Render from the outcome instead of printing fragments from the request helpers.
             let sample_outcome = match test_type {
                 TestType::Download => test_download_request(
                     client,
                     payload_size,
-                    options.output_format,
+                    OutputFormat::None,
                     &base_url,
                     Some(timeout),
                 ),
                 TestType::Upload => test_upload_request(
                     client,
                     payload_size,
-                    options.output_format,
+                    OutputFormat::None,
                     &base_url,
                     Some(timeout),
                 ),
@@ -553,6 +577,13 @@ fn run_tests_with_control<S: Fn(Duration)>(
                         duration.as_millis(),
                     );
                     successes += 1;
+                    progress.set_position(successes);
+                    progress.set_status(|| {
+                        format!(
+                            "> Last sample: {mbits:.2} Mbit/s in {} ms",
+                            duration.as_millis()
+                        )
+                    });
                     retry_streak = 0;
                     measurements.push(Measurement {
                         test_type,
@@ -590,9 +621,17 @@ fn run_tests_with_control<S: Fn(Duration)>(
                             duration.as_millis(),
                             delay.as_millis(),
                         );
-                        if options.output_format == OutputFormat::StdOut {
-                            print_retry_notice(delay, attempts, max_attempts);
-                        }
+                        progress.show_retry(|| {
+                            let cause = status_code.map_or_else(
+                                || "Transport error".into(),
+                                |code| format!("HTTP {}", code.as_u16()),
+                            );
+                            format!(
+                                "> {cause}; retrying in {} ({attempts}/{max_attempts}){}",
+                                format_retry_delay(delay),
+                                format_retry_eta(delay),
+                            )
+                        });
                         sleep_fn(delay);
                     }
                 }
@@ -623,19 +662,16 @@ fn run_tests_with_control<S: Fn(Duration)>(
             }
         }
 
-        if options.output_format == OutputFormat::StdOut {
-            print_progress(&label, successes, options.nr_tests);
-            stdout::print_line(format_args!(""));
-        }
+        progress.clear();
 
-        payload_attempt_stats.push(PayloadAttemptStats {
+        let stats = PayloadAttemptStats {
             test_type,
             payload_size,
             attempts,
             successes,
             skipped,
             target_successes: options.nr_tests,
-        });
+        };
 
         if successes < options.nr_tests {
             log::warn!(
@@ -646,6 +682,10 @@ fn run_tests_with_control<S: Fn(Duration)>(
         }
 
         let duration = start.elapsed();
+        if let Some(table) = table.as_deref() {
+            table.print_row(&stats, &measurements[first_sample..]);
+        }
+        payload_attempt_stats.push(stats);
         if !options.disable_dynamic_max_payload_size && duration > TIME_THRESHOLD {
             log::info!("Exceeded threshold");
             break;
@@ -946,15 +986,6 @@ fn print_skipped_sample(duration: Duration, status_code: StatusCode, payload_siz
         format_bytes(payload_size_bytes),
         duration.as_millis(),
         status_code
-    ));
-}
-
-fn print_retry_notice(delay: Duration, attempt: u32, max_attempts: u32) {
-    let delay_display = format_retry_delay(delay);
-    let eta_display = format_retry_eta(delay);
-    stdout::print(format_args!(
-        " retrying in {}{} ({}/{})  ",
-        delay_display, eta_display, attempt, max_attempts
     ));
 }
 
@@ -1649,6 +1680,7 @@ mod tests {
             vec![2],
             options,
             &mut control,
+            None,
             sleep,
         );
         let (uploads, _) = run_tests_with_control(
@@ -1657,6 +1689,7 @@ mod tests {
             vec![2],
             options,
             &mut control,
+            None,
             sleep,
         );
         server.join().unwrap();

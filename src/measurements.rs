@@ -64,6 +64,124 @@ impl Display for Measurement {
     }
 }
 
+/// Shared column geometry for the persisted table and its temporary progress row.
+pub(crate) mod transfer_columns {
+    use super::{format_bytes_with_separator, TestType};
+
+    const TEST_WIDTH: usize = 9;
+    const PAYLOAD_WIDTH: usize = 7;
+    const LABEL_WIDTH: usize = TEST_WIDTH + 1 + PAYLOAD_WIDTH;
+    const DIVIDER_PAD: &str = "  ";
+    const DIVIDER_WIDTH: usize = 2 * DIVIDER_PAD.len() + 1;
+    pub(super) const RATE_WIDTH: usize = 8;
+    const RATES_WIDTH: usize = 3 * RATE_WIDTH + 2;
+    pub(crate) const SAMPLES_WIDTH: usize = 7;
+    // The brackets replace the pipes, so the bar also takes the inner padding.
+    pub(crate) const BAR_WIDTH: usize = RATES_WIDTH + 2 * DIVIDER_PAD.len();
+    pub(crate) const BAR_OFFSET: usize = LABEL_WIDTH + DIVIDER_PAD.len();
+    pub(crate) const ROW_WIDTH: usize =
+        LABEL_WIDTH + 2 * DIVIDER_WIDTH + RATES_WIDTH + SAMPLES_WIDTH;
+
+    fn label(test: &str, payload: &str) -> String {
+        format!("{test:<TEST_WIDTH$} {payload:>PAYLOAD_WIDTH$}")
+    }
+
+    pub(crate) fn payload_label(test_type: TestType, bytes: usize) -> String {
+        label(
+            &format!("{test_type:?}"),
+            &format_bytes_with_separator(bytes, " "),
+        )
+    }
+
+    // Indicatif applies bar and count widths when drawing, not to the template text.
+    pub(crate) fn live_row(label: &str, bar: &str, samples: &str) -> String {
+        format!("{label}{DIVIDER_PAD}[{bar}]{DIVIDER_PAD}{samples}")
+    }
+
+    pub(super) fn completed_row(label: &str, [avg, min, max]: [&str; 3], samples: &str) -> String {
+        format!(
+            "{label}{DIVIDER_PAD}|{DIVIDER_PAD}{avg:>RATE_WIDTH$} {min:>RATE_WIDTH$} {max:>RATE_WIDTH$}{DIVIDER_PAD}|{DIVIDER_PAD}{samples:>SAMPLES_WIDTH$}"
+        )
+    }
+
+    pub(super) fn header() -> String {
+        completed_row(&label("Test", "Payload"), ["Avg", "Min", "Max"], "Samples")
+    }
+}
+
+/// A running summary for interactive output. Each payload is rendered once.
+pub(crate) struct TransferTable {
+    verbose: bool,
+    started: bool,
+}
+
+impl TransferTable {
+    pub(crate) fn new(verbose: bool) -> Self {
+        Self {
+            verbose,
+            started: false,
+        }
+    }
+
+    pub(crate) fn start(&mut self) {
+        if !self.started {
+            stdout::print(format_args!("{}", self.render_header()));
+            self.started = true;
+        }
+    }
+
+    fn render_header(&self) -> String {
+        let mut header = transfer_columns::header();
+        if self.verbose {
+            header.push_str("  Attempts  Skipped");
+        }
+        let rule: String = header
+            .chars()
+            .map(|c| if c == '|' { '+' } else { '-' })
+            .collect();
+        format!("Speed test results (Mbit/s)\n\n{header}\n{rule}\n")
+    }
+
+    pub(crate) fn print_row(&self, attempts: &PayloadAttemptStats, samples: &[Measurement]) {
+        stdout::print(format_args!("{}", self.render_row(attempts, samples)));
+    }
+
+    fn render_row(&self, attempts: &PayloadAttemptStats, samples: &[Measurement]) -> String {
+        let stats = calc_stats(samples.iter().map(|sample| sample.mbit).collect());
+        let [avg, min, max] = stats.map_or_else(
+            || ["N/A".to_owned(), "N/A".to_owned(), "N/A".to_owned()],
+            |(min, _, _, _, max, avg)| [avg, min, max].map(format_table_rate),
+        );
+        let label = transfer_columns::payload_label(attempts.test_type, attempts.payload_size);
+        let count = format!("{}/{}", attempts.successes, attempts.target_successes);
+        let mut output = transfer_columns::completed_row(&label, [&avg, &min, &max], &count);
+        if self.verbose {
+            output.push_str(&format!(
+                " {:>9} {:>8}",
+                attempts.attempts, attempts.skipped
+            ));
+        }
+        output.push('\n');
+        if self.verbose {
+            if let Some((min, q1, median, q3, max, _)) = stats {
+                let plot = boxplot::render_plot(min, q1, median, q3, max);
+                output.push_str(&format!("{plot}\n\n"));
+            }
+        }
+        output
+    }
+}
+
+fn format_table_rate(rate: f64) -> String {
+    let fixed = format!("{rate:.2}");
+    if fixed.len() <= transfer_columns::RATE_WIDTH {
+        fixed
+    } else {
+        // Keep separators aligned even for unusually fast local test runs.
+        format!("{rate:.2e}")
+    }
+}
+
 pub(crate) fn log_measurements(
     report: &SpeedTestReport,
     payload_sizes: Vec<usize>,
@@ -340,9 +458,13 @@ fn median(data: &[f64]) -> f64 {
 }
 
 pub(crate) fn format_bytes(bytes: usize) -> String {
+    format_bytes_with_separator(bytes, "")
+}
+
+fn format_bytes_with_separator(bytes: usize, separator: &str) -> String {
     match bytes {
-        1_000..=999_999 => format!("{}KB", bytes / 1_000),
-        1_000_000..=999_999_999 => format!("{}MB", bytes / 1_000_000),
+        1_000..=999_999 => format!("{}{separator}KB", bytes / 1_000),
+        1_000_000..=999_999_999 => format!("{}{separator}MB", bytes / 1_000_000),
         _ => format!("{bytes} bytes"),
     }
 }
@@ -350,6 +472,70 @@ pub(crate) fn format_bytes(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_table_aligns_dividers_and_keeps_partial_and_empty_payloads() {
+        let table = TransferTable::new(false);
+        let partial = PayloadAttemptStats {
+            test_type: TestType::Download,
+            payload_size: 100_000,
+            attempts: 3,
+            successes: 2,
+            skipped: 1,
+            target_successes: 3,
+        };
+        let samples = [12.5, 19.5].map(|mbit| Measurement {
+            test_type: partial.test_type,
+            payload_size: partial.payload_size,
+            mbit,
+        });
+        let header = table.render_header();
+        assert_eq!(
+            header.lines().collect::<Vec<_>>(),
+            [
+                "Speed test results (Mbit/s)",
+                "",
+                "Test      Payload  |       Avg      Min      Max  |  Samples",
+                "-------------------+------------------------------+---------",
+            ]
+        );
+        assert_eq!(
+            table.render_row(&partial, &samples),
+            "Download   100 KB  |     16.00    12.50    19.50  |      2/3\n"
+        );
+        let empty = PayloadAttemptStats {
+            test_type: TestType::Upload,
+            payload_size: 1_000_000,
+            attempts: 1,
+            successes: 0,
+            skipped: 1,
+            target_successes: 3,
+        };
+        assert_eq!(
+            table.render_row(&empty, &[]),
+            "Upload       1 MB  |       N/A      N/A      N/A  |      0/3\n"
+        );
+    }
+
+    #[test]
+    fn live_bar_brackets_replace_table_dividers() {
+        use transfer_columns::{BAR_OFFSET, BAR_WIDTH, ROW_WIDTH, SAMPLES_WIDTH};
+        let label = transfer_columns::payload_label(TestType::Download, 10_000_000);
+        let bar = "-".repeat(BAR_WIDTH);
+        let row = transfer_columns::live_row(&label, &bar, &format!("{:>SAMPLES_WIDTH$}", "2/10"));
+        let header = transfer_columns::header();
+        assert_eq!(row.find('['), Some(BAR_OFFSET));
+        assert_eq!(row.find('['), header.find('|'));
+        assert_eq!(row.find(']'), header.rfind('|'));
+        assert_eq!(row.len(), ROW_WIDTH);
+        assert_eq!(row.len(), header.len());
+    }
+
+    #[test]
+    fn large_rates_do_not_widen_columns() {
+        assert_eq!(format_table_rate(100_000.0), "1.00e5");
+        assert_eq!(format_table_rate(99_999.0), "99999.00");
+    }
 
     #[test]
     fn test_format_bytes() {

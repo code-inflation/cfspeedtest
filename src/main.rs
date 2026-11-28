@@ -1,3 +1,5 @@
+mod diagnostics;
+
 use cfspeedtest::run::RunConfig;
 use cfspeedtest::speedtest::speed_test_with_config;
 use cfspeedtest::stdout;
@@ -6,7 +8,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use std::error::Error;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -67,7 +69,9 @@ fn local_address(options: &SpeedTestCLIOptions) -> Option<IpAddr> {
 }
 
 fn main() -> ExitCode {
-    env_logger::init();
+    // The CLI reports run errors separately. Keep stderr available for live
+    // progress unless the user enables diagnostic logging.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
     let cli = CliOptions::parse();
     let options = cli.options;
     let local_address = local_address(&options);
@@ -107,24 +111,30 @@ fn main() -> ExitCode {
         eprintln!("Failed to install cancellation handler: {error}");
         return ExitCode::FAILURE;
     }
-    if options.output_format == OutputFormat::StdOut {
+    let human_output = options.output_format == OutputFormat::StdOut;
+    if human_output {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
     }
     let report = speed_test_with_config(client, options, config);
-    for error in &report.errors {
-        let payload = error
-            .payload_size
-            .map_or(String::new(), |bytes| format!(" ({bytes} bytes)"));
-        eprintln!("{}{}: {}", error.stage, payload, error.error);
-    }
-    if let Some(reason) = report.stop_reason {
-        eprintln!("Run stopped: {reason:?}");
-    }
-    if report.exit_code() != 0 {
-        eprintln!(
-            "Run status: {:?}; completed measurements are retained in the output",
-            report.status
-        );
+    if human_output {
+        // Diagnostics are best-effort and do not change the run's exit status.
+        let _ = diagnostics::write_human(&report, io::stderr().lock());
+    } else {
+        for error in &report.errors {
+            let payload = error
+                .payload_size
+                .map_or(String::new(), |bytes| format!(" ({bytes} bytes)"));
+            eprintln!("{}{}: {}", error.stage, payload, error.error);
+        }
+        if let Some(reason) = report.stop_reason {
+            eprintln!("Run stopped: {reason:?}");
+        }
+        if report.exit_code() != 0 {
+            eprintln!(
+                "Run status: {:?}; completed measurements are retained in the output",
+                report.status
+            );
+        }
     }
     command_exit_code(report.exit_code())
 }
