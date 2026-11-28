@@ -2,6 +2,7 @@ use crate::measurements::format_bytes;
 use crate::measurements::log_measurements;
 use crate::measurements::Measurement;
 use crate::measurements::PayloadAttemptStats;
+use crate::measurements::TransferTable;
 use crate::progress::{print_progress, Progress};
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
@@ -17,6 +18,7 @@ use reqwest::{blocking::Client, header::RETRY_AFTER, StatusCode};
 use serde::Serialize;
 use std::{
     fmt::Display,
+    io::{self, IsTerminal},
     sync::{
         atomic::{AtomicBool, Ordering},
         LazyLock,
@@ -151,6 +153,11 @@ pub fn speed_test_with_config(
         output_format: options.output_format,
         disable_dynamic_max_payload_size: options.disable_dynamic_max_payload_size,
     };
+    // Keep redirected human-readable output in the end-of-run summary format.
+    let interactive = options.output_format == OutputFormat::StdOut
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal();
+    let mut table = interactive.then(|| TransferTable::new(options.verbose));
     let mut measurements = Vec::new();
     let mut payload_attempt_stats = Vec::new();
     let cancelled = control.config.cancelled.clone();
@@ -165,6 +172,7 @@ pub fn speed_test_with_config(
                 payload_sizes.clone(),
                 retry_options,
                 &mut control,
+                table.as_mut(),
                 |delay| interruptible_sleep(delay, &cancelled),
             );
             measurements.extend(samples);
@@ -196,12 +204,14 @@ pub fn speed_test_with_config(
         payload_attempt_stats,
         errors: control.errors,
     };
-    log_measurements(
-        &report,
-        payload_sizes,
-        options.verbose,
-        options.output_format,
-    );
+    if table.is_none() {
+        log_measurements(
+            &report,
+            payload_sizes,
+            options.verbose,
+            options.output_format,
+        );
+    }
     report
 }
 
@@ -469,6 +479,7 @@ pub fn run_tests_with_retries(
             disable_dynamic_max_payload_size,
         },
         &mut control,
+        None,
         |delay| interruptible_sleep(delay, &cancelled),
     )
 }
@@ -492,6 +503,7 @@ fn run_tests_with_sleep<S: Fn(Duration)>(
         payload_sizes,
         options,
         &mut control,
+        None,
         sleep_fn,
     )
 }
@@ -502,6 +514,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
     payload_sizes: Vec<usize>,
     options: RetryRunOptions,
     control: &mut RunControl,
+    mut table: Option<&mut TransferTable>,
     sleep_fn: S,
 ) -> (Vec<Measurement>, Vec<PayloadAttemptStats>) {
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
@@ -514,6 +527,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
         }
         log::debug!("running tests for payload_size {payload_size}");
         let start = Instant::now();
+        let first_sample = measurements.len();
         let progress = Progress::new(
             options.output_format,
             options.nr_tests,
@@ -658,14 +672,14 @@ fn run_tests_with_control<S: Fn(Duration)>(
 
         progress.clear();
 
-        payload_attempt_stats.push(PayloadAttemptStats {
+        let stats = PayloadAttemptStats {
             test_type,
             payload_size,
             attempts,
             successes,
             skipped,
             target_successes: options.nr_tests,
-        });
+        };
 
         if successes < options.nr_tests {
             log::warn!(
@@ -676,6 +690,10 @@ fn run_tests_with_control<S: Fn(Duration)>(
         }
 
         let duration = start.elapsed();
+        if let Some(table) = table.as_deref_mut() {
+            table.print_row(&stats, &measurements[first_sample..]);
+        }
+        payload_attempt_stats.push(stats);
         if !options.disable_dynamic_max_payload_size && duration > TIME_THRESHOLD {
             log::info!("Exceeded threshold");
             break;
@@ -1670,6 +1688,7 @@ mod tests {
             vec![2],
             options,
             &mut control,
+            None,
             sleep,
         );
         let (uploads, _) = run_tests_with_control(
@@ -1678,6 +1697,7 @@ mod tests {
             vec![2],
             options,
             &mut control,
+            None,
             sleep,
         );
         server.join().unwrap();

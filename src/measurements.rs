@@ -64,6 +64,70 @@ impl Display for Measurement {
     }
 }
 
+/// A running summary for interactive output. Each payload is rendered once.
+pub(crate) struct TransferTable {
+    verbose: bool,
+    started: bool,
+}
+
+impl TransferTable {
+    pub(crate) fn new(verbose: bool) -> Self {
+        Self {
+            verbose,
+            started: false,
+        }
+    }
+
+    pub(crate) fn print_row(&mut self, attempts: &PayloadAttemptStats, samples: &[Measurement]) {
+        stdout::print(format_args!("{}", self.render_row(attempts, samples)));
+    }
+
+    fn render_row(&mut self, attempts: &PayloadAttemptStats, samples: &[Measurement]) -> String {
+        let mut output = String::new();
+        if !self.started {
+            output.push_str("Speed test results (Mbit/s)\n");
+            output.push_str("Test      Payload      Avg      Min      Max   Samples");
+            if self.verbose {
+                output.push_str("  Attempts  Skipped");
+            }
+            output.push('\n');
+            self.started = true;
+        }
+
+        let stats = calc_stats(samples.iter().map(|sample| sample.mbit).collect());
+        let [avg, min, max] = stats.map_or_else(
+            || ["N/A".to_owned(), "N/A".to_owned(), "N/A".to_owned()],
+            |(min, _, _, _, max, avg)| {
+                [
+                    format!("{avg:.2}"),
+                    format!("{min:.2}"),
+                    format!("{max:.2}"),
+                ]
+            },
+        );
+        let test = format!("{:?}", attempts.test_type);
+        let payload = format_bytes(attempts.payload_size);
+        let count = format!("{}/{}", attempts.successes, attempts.target_successes);
+        output.push_str(&format!(
+            "{test:<9} {payload:>7} {avg:>8} {min:>8} {max:>8} {count:>9}"
+        ));
+        if self.verbose {
+            output.push_str(&format!(
+                " {:>9} {:>8}",
+                attempts.attempts, attempts.skipped
+            ));
+        }
+        output.push('\n');
+        if self.verbose {
+            if let Some((min, q1, median, q3, max, _)) = stats {
+                let plot = boxplot::render_plot(min, q1, median, q3, max);
+                output.push_str(&format!("{plot}\n\n"));
+            }
+        }
+        output
+    }
+}
+
 pub(crate) fn log_measurements(
     report: &SpeedTestReport,
     payload_sizes: Vec<usize>,
@@ -350,6 +414,45 @@ pub(crate) fn format_bytes(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_table_keeps_partial_and_empty_payloads_without_repeating_the_header() {
+        let mut table = TransferTable::new(false);
+        let partial = PayloadAttemptStats {
+            test_type: TestType::Download,
+            payload_size: 100_000,
+            attempts: 3,
+            successes: 2,
+            skipped: 1,
+            target_successes: 3,
+        };
+        let samples = [12.5, 19.5].map(|mbit| Measurement {
+            test_type: partial.test_type,
+            payload_size: partial.payload_size,
+            mbit,
+        });
+        let first = table.render_row(&partial, &samples);
+        assert_eq!(
+            first.lines().collect::<Vec<_>>(),
+            [
+                "Speed test results (Mbit/s)",
+                "Test      Payload      Avg      Min      Max   Samples",
+                "Download    100KB    16.00    12.50    19.50       2/3",
+            ]
+        );
+        let empty = PayloadAttemptStats {
+            test_type: TestType::Upload,
+            payload_size: 1_000_000,
+            attempts: 1,
+            successes: 0,
+            skipped: 1,
+            target_successes: 3,
+        };
+        assert_eq!(
+            table.render_row(&empty, &[]),
+            "Upload        1MB      N/A      N/A      N/A       0/3\n"
+        );
+    }
 
     #[test]
     fn test_format_bytes() {

@@ -91,6 +91,7 @@ fn p1_cli_redirected_human_output_has_no_progress() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("Avg GET request latency"), "{stdout}");
     assert!(stdout.contains("Summary Statistics"), "{stdout}");
+    assert!(!stdout.contains("Speed test results (Mbit/s)"), "{stdout}");
     assert!(stderr.contains("HTTP 429"), "{stderr}");
     for text in [&stdout, &stderr] {
         assert!(!text.contains(['\r', '\x1b']), "{text:?}");

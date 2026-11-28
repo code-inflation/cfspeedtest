@@ -66,7 +66,7 @@ Example usage:
 Example with json-pretty output:  
 [![asciicast](https://asciinema.org/a/P6IUAADtaCq3bT18GbYVHmksA.svg)](https://asciinema.org/a/P6IUAADtaCq3bT18GbYVHmksA)
 
-In human-readable mode, live progress is shown on stderr only when it is a terminal. Redirecting stdout still captures the results without the progress bar. CSV and JSON modes never draw a progress bar.
+In human-readable mode, live progress is shown on stderr only when it is a terminal. When both stdout and stderr are terminals, each completed transfer size adds a row to the results table. Redirecting stdout keeps the end-of-run summary instead, without progress redraws. CSV and JSON modes never draw a progress bar.
 
 ### Run limits and failures
 
