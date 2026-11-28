@@ -1,13 +1,12 @@
-use cfspeedtest::speedtest;
-use cfspeedtest::OutputFormat;
-use cfspeedtest::SpeedTestCLIOptions;
+use cfspeedtest::run::RunConfig;
+use cfspeedtest::speedtest::speed_test_with_config;
+use cfspeedtest::{OutputFormat, SpeedTestCLIOptions};
+use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
+use std::error::Error;
 use std::io;
 use std::net::IpAddr;
-
-use cfspeedtest::run::RunConfig;
-use speedtest::speed_test_with_config;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -32,10 +31,32 @@ fn print_completions<G: clap_complete::Generator>(gen: G, cmd: &mut clap::Comman
     generate(gen, cmd, cmd.get_name().to_string(), &mut io::stdout());
 }
 
+/// Resolve `--ipv4`/`--ipv6` into a local address, rejecting values that parse
+/// as an address of the wrong family.
+fn local_address(options: &SpeedTestCLIOptions) -> Option<IpAddr> {
+    let (flag, family, input, address) = if let Some(input) = &options.ipv4 {
+        ("--ipv4", "IPv4", input, input.parse().map(IpAddr::V4))
+    } else if let Some(input) = &options.ipv6 {
+        ("--ipv6", "IPv6", input, input.parse().map(IpAddr::V6))
+    } else {
+        return None;
+    };
+    match address {
+        Ok(address) => Some(address),
+        Err(_) => CliOptions::command()
+            .error(
+                ErrorKind::ValueValidation,
+                format!("invalid {family} address '{input}' for {flag}"),
+            )
+            .exit(),
+    }
+}
+
 fn main() -> ExitCode {
     env_logger::init();
     let cli = CliOptions::parse();
     let options = cli.options;
+    let local_address = local_address(&options);
 
     if let Some(generator) = options.completion {
         let mut cmd = CliOptions::command();
@@ -47,25 +68,22 @@ fn main() -> ExitCode {
     if options.output_format == OutputFormat::StdOut {
         println!("Starting Cloudflare speed test");
     }
-    let client;
-    if let Some(ref ip) = options.ipv4 {
-        client = reqwest::blocking::Client::builder()
-            .local_address(ip.parse::<IpAddr>().expect("Invalid IPv4 address"))
-            .timeout(std::time::Duration::from_secs(30))
-            .cookie_store(true)
-            .build();
-    } else if let Some(ref ip) = options.ipv6 {
-        client = reqwest::blocking::Client::builder()
-            .local_address(ip.parse::<IpAddr>().expect("Invalid IPv6 address"))
-            .timeout(std::time::Duration::from_secs(30))
-            .cookie_store(true)
-            .build();
-    } else {
-        client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .cookie_store(true)
-            .build();
+    let mut client_builder = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .cookie_store(true);
+    if let Some(address) = local_address {
+        client_builder = client_builder.local_address(address);
     }
+    let client = match client_builder.build() {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("Failed to initialize HTTP client: {error}");
+            if let Some(source) = error.source() {
+                eprintln!("  {source}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     let config = RunConfig {
         base_url: cli.server.as_str().trim_end_matches('/').to_string(),
         max_duration: Duration::from_secs(cli.max_duration),
@@ -79,11 +97,7 @@ fn main() -> ExitCode {
         eprintln!("Failed to install cancellation handler: {error}");
         return ExitCode::FAILURE;
     }
-    let report = speed_test_with_config(
-        client.expect("Failed to initialize reqwest client"),
-        options,
-        config,
-    );
+    let report = speed_test_with_config(client, options, config);
     for error in &report.errors {
         let payload = error
             .payload_size
