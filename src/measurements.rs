@@ -78,8 +78,9 @@ pub(crate) mod transfer_columns {
     pub(crate) const SAMPLES_WIDTH: usize = 7;
     // The brackets replace the pipes, so the bar also takes the inner padding.
     pub(crate) const BAR_WIDTH: usize = RATES_WIDTH + 2 * DIVIDER_PAD.len();
-    pub(crate) const RATES_OFFSET: usize = LABEL_WIDTH + DIVIDER_WIDTH;
-    pub(crate) const ROW_WIDTH: usize = RATES_OFFSET + RATES_WIDTH + DIVIDER_WIDTH + SAMPLES_WIDTH;
+    pub(crate) const BAR_OFFSET: usize = LABEL_WIDTH + DIVIDER_PAD.len();
+    pub(crate) const ROW_WIDTH: usize =
+        LABEL_WIDTH + 2 * DIVIDER_WIDTH + RATES_WIDTH + SAMPLES_WIDTH;
 
     fn label(test: &str, payload: &str) -> String {
         format!("{test:<TEST_WIDTH$} {payload:>PAYLOAD_WIDTH$}")
@@ -518,11 +519,12 @@ mod tests {
 
     #[test]
     fn live_bar_brackets_replace_table_dividers() {
-        use transfer_columns::{BAR_WIDTH, ROW_WIDTH, SAMPLES_WIDTH};
+        use transfer_columns::{BAR_OFFSET, BAR_WIDTH, ROW_WIDTH, SAMPLES_WIDTH};
         let label = transfer_columns::payload_label(TestType::Download, 10_000_000);
         let bar = "-".repeat(BAR_WIDTH);
         let row = transfer_columns::live_row(&label, &bar, &format!("{:>SAMPLES_WIDTH$}", "2/10"));
         let header = transfer_columns::header();
+        assert_eq!(row.find('['), Some(BAR_OFFSET));
         assert_eq!(row.find('['), header.find('|'));
         assert_eq!(row.find(']'), header.rfind('|'));
         assert_eq!(row.len(), ROW_WIDTH);

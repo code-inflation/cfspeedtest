@@ -93,13 +93,13 @@ impl Progress {
 }
 
 fn table_progress_template() -> String {
-    use transfer_columns::{BAR_WIDTH, RATES_OFFSET, SAMPLES_WIDTH};
+    use transfer_columns::{BAR_OFFSET, BAR_WIDTH, SAMPLES_WIDTH};
     let row = transfer_columns::live_row(
         "{prefix}",
         &format!("{{bar:{BAR_WIDTH}}}"),
         &format!("{{samples:>{SAMPLES_WIDTH}}}"),
     );
-    format!("{row}\n{:<RATES_OFFSET$}{{wide_msg}}", "")
+    format!("{row}\n{:<BAR_OFFSET$}{{wide_msg}}", "")
 }
 
 fn progress_template(label: &str, len: u32, columns: usize, with_status: bool) -> String {
@@ -119,7 +119,17 @@ fn progress_template(label: &str, len: u32, columns: usize, with_status: bool) -
 
 #[cfg(test)]
 mod tests {
-    use super::progress_template;
+    use super::{progress_template, table_progress_template};
+
+    #[test]
+    fn status_starts_under_the_opening_bar_bracket() {
+        let template = table_progress_template();
+        let status = template.lines().nth(1).unwrap();
+        assert_eq!(
+            status.find("{wide_msg}"),
+            Some(super::transfer_columns::BAR_OFFSET)
+        );
+    }
 
     #[test]
     fn bar_width_is_capped_on_wide_terminals() {
