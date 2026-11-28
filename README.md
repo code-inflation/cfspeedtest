@@ -56,6 +56,8 @@ Options:
           Maximum total run duration in seconds [default: 120]
       --max-retry-wait <MAX_RETRY_WAIT>
           Maximum cumulative retry wait in seconds [default: 30]
+      --tui
+          Open the experimental full-screen speed test dashboard
   -h, --help
           Print help
   -V, --version
@@ -73,6 +75,18 @@ In human-readable mode, live progress is shown on stderr only when it is a termi
 By default, cfspeedtest reports throughput in decimal megabits per second (`Mbit/s`). Use `cfspeedtest --bytes` to see decimal megabytes per second (`MB/s`) in the live display and summary. For example, `100 Mbit/s` is `12.50 MB/s`.
 
 CSV, JSON, and JSON-pretty always report throughput in `Mbit/s` and do not support `--bytes`.
+
+### Experimental dashboard
+
+```sh
+cfspeedtest --tui
+```
+
+The dashboard charts valid samples as they arrive and shows the current payload, retry countdown, and sample distributions. Dots on the timeline mark payload batches that were skipped or left unrun when the test stopped. The large Mbps figures are the 90th percentiles of the valid samples for each direction. Latency is the average of the unloaded probes. Jitter is the mean absolute change between consecutive valid probes. The dashboard does not measure loaded latency or packet loss.
+
+Press **Tab** to switch between Overview, Samples, and Events. Use **↑/↓** to scroll through samples and errors, **R** to rerun after the test ends, or **Q** to quit. Pressing **Q** or **Ctrl-C** during a run requests cancellation. The dashboard waits for any in-flight request to finish before restoring the terminal.
+
+`--tui` requires an interactive terminal and cannot be combined with `--output-format`, `--verbose`, or `--bytes`. Use the Events view for measurement diagnostics. Leave `RUST_LOG` unset so diagnostic logs do not interrupt the display. Without `--tui`, the existing CLI runs as before.
 
 ### Run limits and failures
 
@@ -94,7 +108,7 @@ Ctrl-C stops new measurements and interrupts retry waits. An in-flight blocking 
 | 3 | Partial: some valid throughput samples exist, but a sample target was missed or a run limit stopped testing. |
 | 130 | Cancelled; any completed measurements are retained. |
 
-Metadata is optional: an unavailable or invalid trace response is reported as an error, but does not by itself make a successful measurement run fail. Failed samples that are replaced by successful retries remain in the error history without making a completed run partial. Operational diagnostics go to stderr in every CLI output mode. In human-readable mode, recorded errors are grouped by stage and payload under the run outcome. A run without recorded errors does not print that heading. A closed stdout, as in `cfspeedtest | head`, is not treated as an error; any other stdout write failure is reported once on stderr.
+Metadata is optional: an unavailable or invalid trace response is reported as an error, but does not by itself make a successful measurement run fail. Failed samples that are replaced by successful retries remain in the error history without making a completed run partial. Outside the dashboard, operational diagnostics go to stderr. In human-readable mode, recorded errors are grouped by stage and payload under the run outcome. A run without recorded errors does not print that heading. A closed stdout, as in `cfspeedtest | head`, is not treated as an error; any other stdout write failure is reported once on stderr.
 
 JSON includes `status`, `stop_reason` (`deadline`, `retry_budget`, `cancelled`, or null), and structured `errors` with stage, payload size, HTTP status when available, and reason. Missing metadata is null. `latency_measurement` is always present and includes `status`, `attempts`, `successes`, `target_samples`, and `errors`. Its summary values are null when no valid samples exist; human output uses N/A. `--nr-latency-tests 0` explicitly disables latency testing. CSV retains its throughput-only columns; use the exit code and stderr to detect failures, or JSON for the full outcome.
 
