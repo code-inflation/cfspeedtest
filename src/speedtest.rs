@@ -2,7 +2,7 @@ use crate::measurements::format_bytes;
 use crate::measurements::log_measurements;
 use crate::measurements::Measurement;
 use crate::measurements::PayloadAttemptStats;
-use crate::measurements::TransferTable;
+use crate::measurements::{transfer_columns, TransferTable};
 use crate::progress::{print_progress, Progress};
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
@@ -256,7 +256,7 @@ fn run_latency_with_control(
 ) -> LatencyReport {
     let mut report = LatencyReport::new(nr_latency_tests);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
-    let progress = Progress::new(output_format, nr_latency_tests, "Latency", false);
+    let progress = Progress::new(output_format, nr_latency_tests, "Latency", false, None);
     for _ in 0..nr_latency_tests {
         let Some(timeout) = control.request_timeout() else {
             break;
@@ -526,13 +526,18 @@ fn run_tests_with_control<S: Fn(Duration)>(
             break;
         }
         log::debug!("running tests for payload_size {payload_size}");
-        let start = Instant::now();
         let first_sample = measurements.len();
+        let table_label = table.as_deref_mut().map(|table| {
+            table.start();
+            transfer_columns::payload_label(test_type, payload_size)
+        });
+        let start = Instant::now();
         let progress = Progress::new(
             options.output_format,
             options.nr_tests,
             format!("{test_type:?} {}", format_bytes(payload_size)),
             true,
+            table_label,
         );
 
         let mut attempts = 0;
@@ -550,7 +555,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
             };
             attempts += 1;
             if retry_streak > 0 {
-                progress.set_status(|| format!("Attempt {attempts}/{max_attempts}"));
+                progress.set_status(|| format!("> Attempt {attempts}/{max_attempts}"));
             }
             // Render from the outcome instead of printing fragments from the request helpers.
             let sample_outcome = match test_type {
@@ -586,8 +591,12 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     }
                     successes += 1;
                     progress.set_position(successes);
-                    progress
-                        .set_status(|| format!("{mbits:.2} Mbit/s in {} ms", duration.as_millis()));
+                    progress.set_status(|| {
+                        format!(
+                            "> Last sample: {mbits:.2} Mbit/s in {} ms",
+                            duration.as_millis()
+                        )
+                    });
                     retry_streak = 0;
                     measurements.push(Measurement {
                         test_type,
@@ -633,7 +642,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
                                 |code| format!("HTTP {}", code.as_u16()),
                             );
                             format!(
-                                "{cause}; retrying in {} ({attempts}/{max_attempts}){}",
+                                "> {cause}; retrying in {} ({attempts}/{max_attempts}){}",
                                 format_retry_delay(delay),
                                 format_retry_eta(delay),
                             )
@@ -690,7 +699,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
         }
 
         let duration = start.elapsed();
-        if let Some(table) = table.as_deref_mut() {
+        if let Some(table) = table.as_deref() {
             table.print_row(&stats, &measurements[first_sample..]);
         }
         payload_attempt_stats.push(stats);

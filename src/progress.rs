@@ -1,7 +1,7 @@
-use crate::{stdout, OutputFormat};
+use crate::{measurements::transfer_columns, stdout, OutputFormat};
 use console::{measure_text_width, Term};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use std::borrow::Cow;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
+use std::{borrow::Cow, fmt};
 
 pub fn print_progress(name: &str, curr: u32, max: u32) {
     const BAR_LEN: u32 = 30;
@@ -24,6 +24,7 @@ impl Progress {
         len: u32,
         label: impl Into<Cow<'static, str>>,
         with_status: bool,
+        table_label: Option<String>,
     ) -> Self {
         if output_format != OutputFormat::StdOut || len == 0 {
             return Self(None);
@@ -32,14 +33,35 @@ impl Progress {
         if target.is_hidden() {
             return Self(None);
         }
-        let label = label.into();
-        let (_, columns) = Term::stderr().size();
-        let template = progress_template(&label, len, usize::from(columns), with_status);
-        let bar = ProgressBar::with_draw_target(Some(u64::from(len)), target).with_style(
-            ProgressStyle::with_template(&template)
-                .expect("valid progress template")
-                .progress_chars("=-"),
-        );
+        let columns = usize::from(Term::stderr().size().1);
+        let table_label = table_label.filter(|_| columns >= transfer_columns::ROW_WIDTH);
+        let aligned = table_label.is_some();
+        let (label, template) = if let Some(label) = table_label {
+            (Cow::Owned(label), table_progress_template())
+        } else {
+            let label = label.into();
+            let template = progress_template(&label, len, columns, with_status);
+            (label, template)
+        };
+        let style = ProgressStyle::with_template(&template)
+            .expect("valid progress template")
+            .progress_chars("=-");
+        let style = if aligned {
+            style.with_key(
+                "samples",
+                |state: &ProgressState, output: &mut dyn fmt::Write| {
+                    let _ = write!(
+                        output,
+                        "{}/{}",
+                        state.pos(),
+                        state.len().unwrap_or_default()
+                    );
+                },
+            )
+        } else {
+            style
+        };
+        let bar = ProgressBar::with_draw_target(Some(u64::from(len)), target).with_style(style);
         bar.set_prefix(label);
         Self(Some(bar))
     }
@@ -68,6 +90,16 @@ impl Progress {
             bar.finish_and_clear();
         }
     }
+}
+
+fn table_progress_template() -> String {
+    use transfer_columns::{BAR_WIDTH, RATES_OFFSET, SAMPLES_WIDTH};
+    let row = transfer_columns::row(
+        "{prefix}",
+        &format!("[{{bar:{BAR_WIDTH}}}]"),
+        &format!("{{samples:>{SAMPLES_WIDTH}}}"),
+    );
+    format!("{row}\n{:<RATES_OFFSET$}{{wide_msg}}", "")
 }
 
 fn progress_template(label: &str, len: u32, columns: usize, with_status: bool) -> String {
