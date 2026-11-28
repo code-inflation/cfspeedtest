@@ -112,10 +112,6 @@ impl Server {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command
     }
-
-    pub fn run(&self, args: &[&str]) -> Output {
-        finish(self.command(args).spawn().unwrap(), Duration::from_secs(4))
-    }
 }
 
 impl Drop for Server {

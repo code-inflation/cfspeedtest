@@ -1,4 +1,7 @@
-use super::support::{finish, Response, Server};
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+mod support;
+
 use nix::pty::{openpty, Winsize};
 use std::cell::Cell;
 use std::fs::File;
@@ -7,6 +10,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use support::{finish, Response, Server};
 
 fn terminal_output(mut command: Command, log_filter: Option<&str>) -> Vec<(Instant, Vec<u8>)> {
     let pty = openpty(

@@ -1,7 +1,4 @@
 mod support;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "support/terminal.rs"]
-mod terminal;
 
 use serde_json::Value;
 use std::process::{Command, Output, Stdio};
@@ -9,6 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::{Response, Server};
+
+fn run_piped(server: &Server, args: &[&str]) -> Output {
+    support::finish(
+        server.command(args).spawn().unwrap(),
+        Duration::from_secs(4),
+    )
+}
 
 fn json(output: &std::process::Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
@@ -21,7 +25,7 @@ fn json(output: &std::process::Output) -> Value {
 }
 
 #[test]
-fn p1_cli_all_speed_samples_failed_is_nonzero() {
+fn all_speed_samples_failed_is_nonzero() {
     let server = Server::new(|path| {
         if path.starts_with("/__down") {
             Response::new(403, "forbidden")
@@ -29,7 +33,7 @@ fn p1_cli_all_speed_samples_failed_is_nonzero() {
             Response::normal(path)
         }
     });
-    let output = server.run(&[]);
+    let output = run_piped(&server, &[]);
     assert_eq!(output.status.code(), Some(1));
     let report = json(&output);
     assert_eq!(report["status"], "failed");
@@ -39,7 +43,7 @@ fn p1_cli_all_speed_samples_failed_is_nonzero() {
 }
 
 #[test]
-fn p1_cli_latency_http_errors_are_not_samples() {
+fn latency_http_errors_are_not_samples() {
     let server = Server::new(|path| {
         if path == "/__down?bytes=0" {
             Response::new(503, "unavailable")
@@ -47,7 +51,7 @@ fn p1_cli_latency_http_errors_are_not_samples() {
             Response::normal(path)
         }
     });
-    let output = server.run(&["--nr-latency-tests", "2"]);
+    let output = run_piped(&server, &["--nr-latency-tests", "2"]);
     let report = json(&output);
     assert_eq!(report["latency_measurement"]["successes"], 0);
     assert_eq!(report["latency_measurement"]["attempts"], 2);
@@ -58,13 +62,13 @@ fn p1_cli_latency_http_errors_are_not_samples() {
 }
 
 #[test]
-fn p1_cli_failed_latency_is_na_in_human_output() {
+fn failed_latency_is_na_in_human_output() {
     let server = Server::new(|path| {
         let mut response = Response::normal(path);
         response.disconnect = path == "/__down?bytes=0";
         response
     });
-    let output = server.run(&["--nr-latency-tests", "2", "-o", "stdout"]);
+    let output = run_piped(&server, &["--nr-latency-tests", "2", "-o", "stdout"]);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("latency N/A"), "{text}");
     assert!(!text.contains("latency 0.00"));
@@ -72,7 +76,7 @@ fn p1_cli_failed_latency_is_na_in_human_output() {
 }
 
 #[test]
-fn p1_cli_redirected_human_output_has_no_progress() {
+fn redirected_human_output_has_no_progress() {
     let downloads = AtomicUsize::new(0);
     let server = Server::new(move |path| {
         if path == "/__down?bytes=100000" && downloads.fetch_add(1, Ordering::SeqCst) < 2 {
@@ -106,7 +110,7 @@ fn p1_cli_redirected_human_output_has_no_progress() {
 }
 
 #[test]
-fn p1_cli_human_output_explains_partial_results() {
+fn human_output_explains_partial_results() {
     let downloads = AtomicUsize::new(0);
     let server = Server::new(move |path| {
         if path == "/__down?bytes=100000" && downloads.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -128,7 +132,7 @@ fn p1_cli_human_output_explains_partial_results() {
 }
 
 #[test]
-fn p1_cli_clean_human_output_needs_no_outcome_heading() {
+fn clean_human_output_needs_no_outcome_heading() {
     let server = Server::new(Response::normal);
     let output = server
         .command(&["-o", "stdout"])
@@ -144,7 +148,7 @@ fn p1_cli_clean_human_output_needs_no_outcome_heading() {
 }
 
 #[test]
-fn p1_cli_metadata_errors_are_optional_and_explicit() {
+fn metadata_errors_are_optional_and_explicit() {
     for (status, body, disconnect) in [
         (503, "unavailable", false),
         (200, "ip=not-an-ip\ncolo=\n", false),
@@ -159,7 +163,7 @@ fn p1_cli_metadata_errors_are_optional_and_explicit() {
                 Response::normal(path)
             }
         });
-        let output = server.run(&[]);
+        let output = run_piped(&server, &[]);
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -175,7 +179,7 @@ fn p1_cli_metadata_errors_are_optional_and_explicit() {
 }
 
 #[test]
-fn p1_cli_partial_samples_have_distinct_exit_and_keep_results() {
+fn partial_samples_have_distinct_exit_and_keep_results() {
     let count = AtomicUsize::new(0);
     let server = Server::new(move |path| {
         if path.starts_with("/__down") && count.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -184,7 +188,7 @@ fn p1_cli_partial_samples_have_distinct_exit_and_keep_results() {
             Response::normal(path)
         }
     });
-    let output = server.run(&["-n", "2"]);
+    let output = run_piped(&server, &["-n", "2"]);
     assert_eq!(output.status.code(), Some(3));
     let report = json(&output);
     assert_eq!(report["status"], "partial");
@@ -193,9 +197,9 @@ fn p1_cli_partial_samples_have_distinct_exit_and_keep_results() {
 }
 
 #[test]
-fn p1_cli_success_and_disabled_latency_are_explicit() {
+fn success_and_disabled_latency_are_explicit() {
     let server = Server::new(Response::normal);
-    let output = server.run(&[]);
+    let output = run_piped(&server, &[]);
     assert_eq!(output.status.code(), Some(0));
     let report = json(&output);
     assert_eq!(report["status"], "complete");
@@ -204,7 +208,7 @@ fn p1_cli_success_and_disabled_latency_are_explicit() {
 }
 
 #[test]
-fn p1_cli_valid_zero_latency_is_preserved() {
+fn valid_zero_latency_is_preserved() {
     let server = Server::new(|path| {
         let mut response = Response::normal(path);
         if path == "/__down?bytes=0" {
@@ -214,7 +218,7 @@ fn p1_cli_valid_zero_latency_is_preserved() {
         }
         response
     });
-    let output = server.run(&["--nr-latency-tests", "1"]);
+    let output = run_piped(&server, &["--nr-latency-tests", "1"]);
     let report = json(&output);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(report["latency_measurement"]["status"], "complete");
@@ -223,7 +227,7 @@ fn p1_cli_valid_zero_latency_is_preserved() {
 }
 
 #[test]
-fn p1_cli_refuses_retry_after_beyond_budget() {
+fn refuses_retry_after_beyond_budget() {
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
     let server = Server::new(move |path| {
@@ -236,14 +240,14 @@ fn p1_cli_refuses_retry_after_beyond_budget() {
             Response::normal(path)
         }
     });
-    let output = server.run(&["--max-retry-wait", "1"]);
+    let output = run_piped(&server, &["--max-retry-wait", "1"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(json(&output)["stop_reason"], "retry_budget");
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn p1_cli_deadline_bounds_body_reads() {
+fn deadline_bounds_body_reads() {
     let server = Server::new(|path| {
         let mut r = Response::normal(path);
         if path.starts_with("/__down") {
@@ -252,7 +256,7 @@ fn p1_cli_deadline_bounds_body_reads() {
         }
         r
     });
-    let output = server.run(&["--max-duration", "1"]);
+    let output = run_piped(&server, &["--max-duration", "1"]);
     assert_eq!(output.status.code(), Some(1));
     let report = json(&output);
     assert_eq!(report["stop_reason"], "deadline");
@@ -260,7 +264,7 @@ fn p1_cli_deadline_bounds_body_reads() {
 }
 
 #[test]
-fn p1_cli_upload_body_timeout_is_not_success() {
+fn upload_body_timeout_is_not_success() {
     let server = Server::new(|path| {
         let mut response = Response::normal(path);
         if path == "/__up" {
@@ -268,7 +272,7 @@ fn p1_cli_upload_body_timeout_is_not_success() {
         }
         response
     });
-    let output = server.run(&["--upload-only", "--max-duration", "1"]);
+    let output = run_piped(&server, &["--upload-only", "--max-duration", "1"]);
     let report = json(&output);
     assert_eq!(report["speed_measurements"][0]["successes"], 0, "{report}");
     assert_eq!(report["stop_reason"], "deadline");
@@ -276,7 +280,7 @@ fn p1_cli_upload_body_timeout_is_not_success() {
 }
 
 #[test]
-fn p1_cli_metadata_body_is_covered_by_overall_deadline() {
+fn metadata_body_is_covered_by_overall_deadline() {
     let requests = Arc::new(AtomicUsize::new(0));
     let observed = requests.clone();
     let server = Server::new(move |path| {
@@ -287,7 +291,7 @@ fn p1_cli_metadata_body_is_covered_by_overall_deadline() {
         }
         r
     });
-    let output = server.run(&["--max-duration", "1"]);
+    let output = run_piped(&server, &["--max-duration", "1"]);
     assert_eq!(output.status.code(), Some(1));
     let report = json(&output);
     assert_eq!(report["stop_reason"], "deadline");
@@ -296,7 +300,7 @@ fn p1_cli_metadata_body_is_covered_by_overall_deadline() {
 }
 
 #[test]
-fn p1_cli_latency_rejects_truncated_body_and_retains_valid_samples() {
+fn latency_rejects_truncated_body_and_retains_valid_samples() {
     let latency_count = AtomicUsize::new(0);
     let server = Server::new(move |path| {
         let mut response = Response::normal(path);
@@ -306,7 +310,7 @@ fn p1_cli_latency_rejects_truncated_body_and_retains_valid_samples() {
         }
         response
     });
-    let output = server.run(&["--nr-latency-tests", "2"]);
+    let output = run_piped(&server, &["--nr-latency-tests", "2"]);
     let report = json(&output);
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(report["latency_measurement"]["attempts"], 2);
@@ -328,7 +332,7 @@ fn p1_cli_latency_rejects_truncated_body_and_retains_valid_samples() {
 }
 
 #[test]
-fn p1_cli_recovered_retry_is_complete_and_keeps_error_history() {
+fn recovered_retry_is_complete_and_keeps_error_history() {
     let count = AtomicUsize::new(0);
     let server = Server::new(move |path| {
         if path.starts_with("/__down") && count.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -339,7 +343,7 @@ fn p1_cli_recovered_retry_is_complete_and_keeps_error_history() {
             Response::normal(path)
         }
     });
-    let output = server.run(&[]);
+    let output = run_piped(&server, &[]);
     let report = json(&output);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(report["status"], "complete");
@@ -349,7 +353,7 @@ fn p1_cli_recovered_retry_is_complete_and_keeps_error_history() {
 }
 
 #[test]
-fn p1_cli_csv_failures_keep_stdout_parseable() {
+fn csv_failures_keep_stdout_parseable() {
     let server = Server::new(|path| {
         if path.starts_with("/__down") {
             Response::new(403, "forbidden")
@@ -357,7 +361,7 @@ fn p1_cli_csv_failures_keep_stdout_parseable() {
             Response::normal(path)
         }
     });
-    let output = server.run(&["-o", "csv"]);
+    let output = run_piped(&server, &["-o", "csv"]);
     assert_eq!(output.status.code(), Some(1));
     let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
     assert_eq!(reader.headers().unwrap().get(0), Some("test_type"));
@@ -375,7 +379,7 @@ fn p1_cli_csv_failures_keep_stdout_parseable() {
 
 #[cfg(unix)]
 #[test]
-fn p1_cli_cancellation_preserves_completed_samples() {
+fn cancellation_preserves_completed_samples() {
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
     let server = Server::new(move |path| {
@@ -410,7 +414,7 @@ fn p1_cli_cancellation_preserves_completed_samples() {
 }
 
 #[test]
-fn p1_cli_invalid_ip_arguments_are_usage_errors() {
+fn invalid_ip_arguments_are_usage_errors() {
     for (flag, value, expected) in [
         ("--ipv4", "not-an-ip", "invalid IPv4 address"),
         ("--ipv6", "not-an-ip", "invalid IPv6 address"),
@@ -438,10 +442,10 @@ fn p1_cli_invalid_ip_arguments_are_usage_errors() {
 }
 
 #[test]
-fn p1_cli_valid_ip_arguments_are_accepted() {
+fn valid_ip_arguments_are_accepted() {
     let server = Server::new(Response::normal);
     for args in [&["--ipv4"][..], &["--ipv4", "127.0.0.1"]] {
-        assert_eq!(server.run(args).status.code(), Some(0));
+        assert_eq!(run_piped(&server, args).status.code(), Some(0));
     }
 
     // Completion generation validates IPv6 without requiring network access.
@@ -455,7 +459,7 @@ fn p1_cli_valid_ip_arguments_are_accepted() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn p1_cli_client_initialization_errors_exit_cleanly() {
+fn client_initialization_errors_exit_cleanly() {
     let output = Command::new(env!("CARGO_BIN_EXE_cfspeedtest"))
         .args(["-o", "json"])
         .env("SSL_CERT_FILE", "/dev/null")
@@ -473,7 +477,7 @@ fn p1_cli_client_initialization_errors_exit_cleanly() {
 }
 
 #[test]
-fn p1_cli_closed_stdout_preserves_a_successful_run() {
+fn closed_stdout_preserves_a_successful_run() {
     let server = Server::new(Response::normal);
     for format in ["stdout", "json", "json-pretty", "csv"] {
         let output = run_with_closed_stdout(&mut server.command(&["-o", format]));
@@ -487,7 +491,7 @@ fn p1_cli_closed_stdout_preserves_a_successful_run() {
 }
 
 #[test]
-fn p1_cli_closed_stdout_preserves_a_failed_run() {
+fn closed_stdout_preserves_a_failed_run() {
     let server = Server::new(|path| {
         if path.starts_with("/__down") {
             Response::new(403, "forbidden")
@@ -503,7 +507,7 @@ fn p1_cli_closed_stdout_preserves_a_failed_run() {
 }
 
 #[test]
-fn p1_cli_help_version_and_completion_survive_closed_stdout() {
+fn help_version_and_completion_survive_closed_stdout() {
     for args in [
         &["--help"][..],
         &["--version"],
@@ -523,7 +527,7 @@ fn p1_cli_help_version_and_completion_survive_closed_stdout() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn p1_cli_unexpected_stdout_errors_exit_one_and_report_once() {
+fn unexpected_stdout_errors_exit_one_and_report_once() {
     let server = Server::new(Response::normal);
     let mut completion = Command::new(env!("CARGO_BIN_EXE_cfspeedtest"));
     completion.args(["--generate-completion", "bash"]);
