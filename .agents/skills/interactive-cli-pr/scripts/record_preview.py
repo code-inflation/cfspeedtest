@@ -38,35 +38,9 @@ DEFAULT_SAMPLES = 10
 DOWN_MBIT = 250.0
 UP_MBIT = 100.0
 # Keep the fixture inside the CLI's default 120-second run deadline.
-DEADLINE_SECONDS = 120
+DEFAULT_MAX_DURATION = 120
+CAPTURE_GRACE_SECONDS = 5
 BLOCK = b"0" * (64 * 1024)
-TCP_INFO = getattr(socket, "TCP_INFO", None)
-
-
-def queued_bytes(sock):
-    """Bytes the peer has not acknowledged yet.
-
-    Linux exposes this directly. Other platforms return 0, so pacing still
-    works, but only up to the socket buffers instead of the peer's reads.
-    """
-    if TCP_INFO is None:
-        return 0
-    try:
-        raw = sock.getsockopt(socket.IPPROTO_TCP, TCP_INFO, 32)
-    except OSError:
-        return 0
-    if len(raw) < 20:
-        return 0
-    return struct.unpack("<I", raw[16:20])[0]
-
-
-def pace(start, sent, mbit, sock):
-    """Wait until `sent` bytes fit the target rate, and let the peer keep up."""
-    while queued_bytes(sock) > 4 * len(BLOCK):
-        time.sleep(0.002)
-    ahead = sent * 8 / (mbit * 1e6) - (time.monotonic() - start)
-    if ahead > 0:
-        time.sleep(ahead)
 
 
 class Fixture(ThreadingHTTPServer):
@@ -126,19 +100,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
         self.respond(size)
         self.wfile.flush()
-        # Pace the body so throughput reflects the configured rate and payload
-        # size stops mattering, which is what a real link does.
+        # Schedule each write before sending it, including the final chunk:
+        # the client stops timing as soon as it has the whole body.
         start = time.monotonic()
         sent = 0
         while sent < size:
             chunk = min(len(BLOCK), size - sent)
+            ahead = (sent + chunk) * 8 / (self.server.down_mbit * 1e6) - (
+                time.monotonic() - start
+            )
+            if ahead > 0:
+                time.sleep(ahead)
             try:
                 self.wfile.write(BLOCK[:chunk])
                 self.wfile.flush()
             except OSError:
                 return
             sent += chunk
-            pace(start, sent, self.server.down_mbit, self.connection)
 
     def do_POST(self):
         if self.path != "/__up":
@@ -159,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(0)
 
 
-def capture(command, prompt, columns, rows):
+def capture(command, prompt, columns, rows, max_duration):
     screen = pyte.Screen(columns, rows)
     stream = pyte.ByteStream(screen)
     stream.feed(prompt.encode())
@@ -184,7 +162,9 @@ def capture(command, prompt, columns, rows):
         try:
             frames = []
             start = time.monotonic()
-            while time.monotonic() - start < 90:
+            # Allow time for the CLI to print its final output and close the PTY.
+            capture_timeout = max_duration + CAPTURE_GRACE_SECONDS
+            while time.monotonic() - start < capture_timeout:
                 if not select.select([master], [], [], 0.5)[0]:
                     continue
                 try:
@@ -200,7 +180,9 @@ def capture(command, prompt, columns, rows):
                 if not frames or frames[-1][1] != state:
                     frames.append((time.monotonic() - start, state))
             else:
-                raise RuntimeError("CLI did not finish within 90 seconds")
+                raise RuntimeError(
+                    f"CLI did not finish within {capture_timeout} seconds"
+                )
             return child.wait(timeout=3), frames
         finally:
             if child.poll() is None:
@@ -323,6 +305,12 @@ def main():
         "--scenario", choices=("clean", "retry", "partial"), default="clean"
     )
     parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="10m")
+    parser.add_argument(
+        "--max-duration",
+        type=int,
+        default=DEFAULT_MAX_DURATION,
+        help="CLI measurement deadline in seconds (default: %(default)s)",
+    )
     parser.add_argument("--columns", type=int, default=100)
     parser.add_argument("--rows", type=int, default=27)
     parser.add_argument(
@@ -343,6 +331,8 @@ def main():
         parser.error(f"{args.binary} not found. Build the PR checkout first.")
     if not 1 <= args.columns <= 240 or not 1 <= args.rows <= 80:
         parser.error("Use a viewport between 1x1 and 240x80")
+    if args.max_duration <= 0:
+        parser.error("Use a positive --max-duration")
     if args.down_mbit <= 0 or args.up_mbit <= 0:
         parser.error("Use positive --down-mbit and --up-mbit rates")
     # Each sample also pays request setup on top of the transfer time, which
@@ -353,12 +343,12 @@ def main():
         for size in SIZES.values()
         if size <= SIZES[args.max_payload_size]
     )
-    if estimated > DEADLINE_SECONDS:
+    if estimated > args.max_duration:
         print(
             f"warning: {args.max_payload_size} at {args.down_mbit:g}/{args.up_mbit:g} "
-            f"Mbit/s needs about {estimated:.0f} s and will hit the CLI's "
-            f"{DEADLINE_SECONDS} s deadline. Lower --max-payload-size or raise "
-            f"--max-duration.",
+            f"Mbit/s is estimated to take {estimated:.0f} s, exceeding the CLI's "
+            f"{args.max_duration} s deadline. Lower --max-payload-size or raise "
+            "--max-duration.",
             file=sys.stderr,
         )
 
@@ -371,13 +361,22 @@ def main():
             flags = [
                 "--max-payload-size",
                 args.max_payload_size,
+                "--max-duration",
+                str(args.max_duration),
                 "--disable-dynamic-max-payload-size",
                 "--server",
                 url,
             ]
-            prompt = f"$ cfspeedtest --max-payload-size {args.max_payload_size} \\\r\n    --disable-dynamic-max-payload-size --server {url}\r\n"
+            prompt = (
+                f"$ cfspeedtest --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
+                f"    --disable-dynamic-max-payload-size --server {url}\r\n"
+            )
             code, frames = capture(
-                [str(args.binary.resolve()), *flags], prompt, args.columns, args.rows
+                [str(args.binary.resolve()), *flags],
+                prompt,
+                args.columns,
+                args.rows,
+                args.max_duration,
             )
             if not frames:
                 raise RuntimeError("The CLI produced no output")
