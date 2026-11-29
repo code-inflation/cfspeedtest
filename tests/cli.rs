@@ -98,6 +98,7 @@ fn redirected_human_output_has_no_progress() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("Avg GET request latency"), "{stdout}");
     assert!(stdout.contains("Summary Statistics"), "{stdout}");
+    assert!(stdout.contains("min/max/avg in Mbit/s"), "{stdout}");
     assert!(!stdout.contains("Speed test results (Mbit/s)"), "{stdout}");
     assert_eq!(
         stderr.trim(),

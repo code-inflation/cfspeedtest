@@ -571,7 +571,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     status_code,
                 } => {
                     log::debug!(
-                        "{test_type:?} {} success: status={} duration={}ms throughput={mbits:.2} mbit/s",
+                        "{test_type:?} {} success: status={} duration={}ms throughput={mbits:.2} Mbit/s",
                         format_bytes(payload_size),
                         status_code,
                         duration.as_millis(),
@@ -972,7 +972,7 @@ fn compute_retry_delay(retry_count: u32, retry_after: Option<Duration>) -> Durat
 
 fn print_current_speed(mbits: f64, duration: Duration, payload_size_bytes: usize) {
     stdout::print(format_args!(
-        "  {:>6.2} mbit/s | {:>5} in {:>4}ms  ",
+        "  {:>6.2} Mbit/s | {:>5} in {:>4}ms  ",
         mbits,
         format_bytes(payload_size_bytes),
         duration.as_millis(),
@@ -981,7 +981,7 @@ fn print_current_speed(mbits: f64, duration: Duration, payload_size_bytes: usize
 
 fn print_skipped_sample(duration: Duration, status_code: StatusCode, payload_size_bytes: usize) {
     stdout::print(format_args!(
-        "  {:>6} mbit/s | {:>5} in {:>4}ms -> status: {}  ",
+        "  {:>6} Mbit/s | {:>5} in {:>4}ms -> status: {}  ",
         "N/A",
         format_bytes(payload_size_bytes),
         duration.as_millis(),
@@ -991,7 +991,7 @@ fn print_skipped_sample(duration: Duration, status_code: StatusCode, payload_siz
 
 fn print_transport_failure(duration: Duration, payload_size_bytes: usize, error: &reqwest::Error) {
     stdout::print(format_args!(
-        "  {:>6} mbit/s | {:>5} in {:>4}ms -> error: {}  ",
+        "  {:>6} Mbit/s | {:>5} in {:>4}ms -> error: {}  ",
         "N/A",
         format_bytes(payload_size_bytes),
         duration.as_millis(),
