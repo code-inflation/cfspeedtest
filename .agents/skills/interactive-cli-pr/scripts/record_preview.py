@@ -10,8 +10,10 @@ import fcntl
 import os
 import pty
 import select
+import socket
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
@@ -33,20 +35,61 @@ SIZES = {
 }
 DEFAULT_LATENCY = 25
 DEFAULT_SAMPLES = 10
-BLOCK = b"0" * (1024 * 1024)
+DOWN_MBIT = 250.0
+UP_MBIT = 100.0
+# Keep the fixture inside the CLI's default 120-second run deadline.
+DEADLINE_SECONDS = 120
+BLOCK = b"0" * (64 * 1024)
+TCP_INFO = getattr(socket, "TCP_INFO", None)
+
+
+def queued_bytes(sock):
+    """Bytes the peer has not acknowledged yet.
+
+    Linux exposes this directly. Other platforms return 0, so pacing still
+    works, but only up to the socket buffers instead of the peer's reads.
+    """
+    if TCP_INFO is None:
+        return 0
+    try:
+        raw = sock.getsockopt(socket.IPPROTO_TCP, TCP_INFO, 32)
+    except OSError:
+        return 0
+    if len(raw) < 20:
+        return 0
+    return struct.unpack("<I", raw[16:20])[0]
+
+
+def pace(start, sent, mbit, sock):
+    """Wait until `sent` bytes fit the target rate, and let the peer keep up."""
+    while queued_bytes(sock) > 4 * len(BLOCK):
+        time.sleep(0.002)
+    ahead = sent * 8 / (mbit * 1e6) - (time.monotonic() - start)
+    if ahead > 0:
+        time.sleep(ahead)
 
 
 class Fixture(ThreadingHTTPServer):
-    def __init__(self, scenario):
+    def __init__(self, scenario, down_mbit, up_mbit):
         super().__init__(("127.0.0.1", 0), Handler)
         self.scenario = scenario
+        self.down_mbit = down_mbit
+        self.up_mbit = up_mbit
         self.downloads = Counter()
         self.uploads = Counter()
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *_args):
         pass
+
+    def setup(self):
+        super().setup()
+        # Without this, every response waits on Nagle plus delayed ACK and the
+        # small payloads measure about 45 ms of stall instead of the link rate.
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def respond(self, size, *, status=200, headers=()):
         self.send_response(status)
@@ -61,6 +104,7 @@ class Handler(BaseHTTPRequestHandler):
             body = b"ip=127.0.0.1\ncolo=XXX\nloc=XX\n"
             self.respond(len(body))
             self.wfile.write(body)
+            self.wfile.flush()
             return
         url = urlsplit(self.path)
         if url.path != "/__down":
@@ -73,7 +117,6 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.062)
             self.respond(0, headers=[("Server-Timing", 'cfL4;desc="?rtt=18000"')])
             return
-        time.sleep(0.108 + 0.008 * (attempt % 4))
         if size == SIZES["100k"] and attempt == 3:
             if self.server.scenario == "retry":
                 self.respond(0, status=429, headers=[("Retry-After", "2")])
@@ -82,11 +125,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(0, status=403)
                 return
         self.respond(size)
-        whole, rest = divmod(size, len(BLOCK))
-        for _ in range(whole):
-            self.wfile.write(BLOCK)
-        if rest:
-            self.wfile.write(BLOCK[:rest])
+        self.wfile.flush()
+        # Pace the body so throughput reflects the configured rate and payload
+        # size stops mattering, which is what a real link does.
+        start = time.monotonic()
+        sent = 0
+        while sent < size:
+            chunk = min(len(BLOCK), size - sent)
+            try:
+                self.wfile.write(BLOCK[:chunk])
+                self.wfile.flush()
+            except OSError:
+                return
+            sent += chunk
+            pace(start, sent, self.server.down_mbit, self.connection)
 
     def do_POST(self):
         if self.path != "/__up":
@@ -100,7 +152,10 @@ class Handler(BaseHTTPRequestHandler):
             if not chunk:
                 return
             remaining -= len(chunk)
-        time.sleep(0.110 + 0.008 * (self.server.uploads[size] % 4))
+        # The client stops its upload timer when the response arrives, so the
+        # delay has to sit here. Reading slowly would not work: the kernel
+        # buffers megabytes ahead of the client's writes either way.
+        time.sleep(size * 8 / (self.server.up_mbit * 1e6))
         self.respond(0)
 
 
@@ -267,9 +322,18 @@ def main():
     parser.add_argument(
         "--scenario", choices=("clean", "retry", "partial"), default="clean"
     )
-    parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="100m")
+    parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="10m")
     parser.add_argument("--columns", type=int, default=100)
     parser.add_argument("--rows", type=int, default=27)
+    parser.add_argument(
+        "--down-mbit",
+        type=float,
+        default=DOWN_MBIT,
+        help="Simulated download rate in Mbit/s",
+    )
+    parser.add_argument(
+        "--up-mbit", type=float, default=UP_MBIT, help="Simulated upload rate in Mbit/s"
+    )
     parser.add_argument("--font", type=Path)
     parser.add_argument(
         "--start-at", help="Start at the first stable frame containing this text"
@@ -279,9 +343,27 @@ def main():
         parser.error(f"{args.binary} not found. Build the PR checkout first.")
     if not 1 <= args.columns <= 240 or not 1 <= args.rows <= 80:
         parser.error("Use a viewport between 1x1 and 240x80")
+    if args.down_mbit <= 0 or args.up_mbit <= 0:
+        parser.error("Use positive --down-mbit and --up-mbit rates")
+    # Each sample also pays request setup on top of the transfer time, which
+    # matters for the small payloads where the paced transfer is quick.
+    setup = 0.02 * 2 * DEFAULT_SAMPLES
+    estimated = setup + sum(
+        DEFAULT_SAMPLES * size * 8 / 1e6 * (1 / args.down_mbit + 1 / args.up_mbit)
+        for size in SIZES.values()
+        if size <= SIZES[args.max_payload_size]
+    )
+    if estimated > DEADLINE_SECONDS:
+        print(
+            f"warning: {args.max_payload_size} at {args.down_mbit:g}/{args.up_mbit:g} "
+            f"Mbit/s needs about {estimated:.0f} s and will hit the CLI's "
+            f"{DEADLINE_SECONDS} s deadline. Lower --max-payload-size or raise "
+            f"--max-duration.",
+            file=sys.stderr,
+        )
 
     font = load_font(args.font)
-    with Fixture(args.scenario) as server:
+    with Fixture(args.scenario, args.down_mbit, args.up_mbit) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
