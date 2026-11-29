@@ -70,7 +70,9 @@ Example with json-pretty output:
 
 In human-readable mode, live progress is shown on stderr only when it is a terminal. When both stdout and stderr are terminals, each completed transfer size adds a row to the results table. Redirecting stdout keeps the end-of-run summary instead, without progress redraws. CSV and JSON modes never draw a progress bar.
 
-Use `cfspeedtest --bytes` to show throughput in decimal megabytes per second (`MB/s`) in the live display and summary. For example, `100 Mbit/s` is `12.50 MB/s`. The default is decimal megabits per second (`Mbit/s`). Throughput values in CSV, JSON, and JSON-pretty are always in `Mbit/s`; these formats cannot be combined with `--bytes`.
+By default, cfspeedtest reports throughput in decimal megabits per second (`Mbit/s`). Use `cfspeedtest --bytes` to see decimal megabytes per second (`MB/s`) in the live display and summary. For example, `100 Mbit/s` is `12.50 MB/s`.
+
+CSV, JSON, and JSON-pretty always report throughput in `Mbit/s` and do not support `--bytes`.
 
 ### Run limits and failures
 
