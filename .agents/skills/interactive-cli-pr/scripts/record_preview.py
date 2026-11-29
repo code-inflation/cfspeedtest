@@ -10,8 +10,10 @@ import fcntl
 import os
 import pty
 import select
+import socket
 import struct
 import subprocess
+import sys
 import termios
 import threading
 import time
@@ -33,20 +35,35 @@ SIZES = {
 }
 DEFAULT_LATENCY = 25
 DEFAULT_SAMPLES = 10
-BLOCK = b"0" * (1024 * 1024)
+DOWN_MBIT = 250.0
+UP_MBIT = 100.0
+# Keep the fixture inside the CLI's default 120-second run deadline.
+DEFAULT_MAX_DURATION = 120
+CAPTURE_GRACE_SECONDS = 5
+BLOCK = b"0" * (64 * 1024)
 
 
 class Fixture(ThreadingHTTPServer):
-    def __init__(self, scenario):
+    def __init__(self, scenario, down_mbit, up_mbit):
         super().__init__(("127.0.0.1", 0), Handler)
         self.scenario = scenario
+        self.down_mbit = down_mbit
+        self.up_mbit = up_mbit
         self.downloads = Counter()
         self.uploads = Counter()
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *_args):
         pass
+
+    def setup(self):
+        super().setup()
+        # Without this, every response waits on Nagle plus delayed ACK and the
+        # small payloads measure about 45 ms of stall instead of the link rate.
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def respond(self, size, *, status=200, headers=()):
         self.send_response(status)
@@ -61,6 +78,7 @@ class Handler(BaseHTTPRequestHandler):
             body = b"ip=127.0.0.1\ncolo=XXX\nloc=XX\n"
             self.respond(len(body))
             self.wfile.write(body)
+            self.wfile.flush()
             return
         url = urlsplit(self.path)
         if url.path != "/__down":
@@ -73,7 +91,6 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.062)
             self.respond(0, headers=[("Server-Timing", 'cfL4;desc="?rtt=18000"')])
             return
-        time.sleep(0.108 + 0.008 * (attempt % 4))
         if size == SIZES["100k"] and attempt == 3:
             if self.server.scenario == "retry":
                 self.respond(0, status=429, headers=[("Retry-After", "2")])
@@ -82,11 +99,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(0, status=403)
                 return
         self.respond(size)
-        whole, rest = divmod(size, len(BLOCK))
-        for _ in range(whole):
-            self.wfile.write(BLOCK)
-        if rest:
-            self.wfile.write(BLOCK[:rest])
+        self.wfile.flush()
+        # Schedule each write before sending it, including the final chunk:
+        # the client stops timing as soon as it has the whole body.
+        start = time.monotonic()
+        sent = 0
+        while sent < size:
+            chunk = min(len(BLOCK), size - sent)
+            ahead = (sent + chunk) * 8 / (self.server.down_mbit * 1e6) - (
+                time.monotonic() - start
+            )
+            if ahead > 0:
+                time.sleep(ahead)
+            try:
+                self.wfile.write(BLOCK[:chunk])
+                self.wfile.flush()
+            except OSError:
+                return
+            sent += chunk
 
     def do_POST(self):
         if self.path != "/__up":
@@ -100,11 +130,14 @@ class Handler(BaseHTTPRequestHandler):
             if not chunk:
                 return
             remaining -= len(chunk)
-        time.sleep(0.110 + 0.008 * (self.server.uploads[size] % 4))
+        # The client stops its upload timer when the response arrives, so the
+        # delay has to sit here. Reading slowly would not work: the kernel
+        # buffers megabytes ahead of the client's writes either way.
+        time.sleep(size * 8 / (self.server.up_mbit * 1e6))
         self.respond(0)
 
 
-def capture(command, prompt, columns, rows):
+def capture(command, prompt, columns, rows, max_duration):
     screen = pyte.Screen(columns, rows)
     stream = pyte.ByteStream(screen)
     stream.feed(prompt.encode())
@@ -129,7 +162,9 @@ def capture(command, prompt, columns, rows):
         try:
             frames = []
             start = time.monotonic()
-            while time.monotonic() - start < 90:
+            # Allow time for the CLI to print its final output and close the PTY.
+            capture_timeout = max_duration + CAPTURE_GRACE_SECONDS
+            while time.monotonic() - start < capture_timeout:
                 if not select.select([master], [], [], 0.5)[0]:
                     continue
                 try:
@@ -145,7 +180,9 @@ def capture(command, prompt, columns, rows):
                 if not frames or frames[-1][1] != state:
                     frames.append((time.monotonic() - start, state))
             else:
-                raise RuntimeError("CLI did not finish within 90 seconds")
+                raise RuntimeError(
+                    f"CLI did not finish within {capture_timeout} seconds"
+                )
             return child.wait(timeout=3), frames
         finally:
             if child.poll() is None:
@@ -267,9 +304,24 @@ def main():
     parser.add_argument(
         "--scenario", choices=("clean", "retry", "partial"), default="clean"
     )
-    parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="100m")
+    parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="10m")
+    parser.add_argument(
+        "--max-duration",
+        type=int,
+        default=DEFAULT_MAX_DURATION,
+        help="CLI measurement deadline in seconds (default: %(default)s)",
+    )
     parser.add_argument("--columns", type=int, default=100)
     parser.add_argument("--rows", type=int, default=27)
+    parser.add_argument(
+        "--down-mbit",
+        type=float,
+        default=DOWN_MBIT,
+        help="Simulated download rate in Mbit/s",
+    )
+    parser.add_argument(
+        "--up-mbit", type=float, default=UP_MBIT, help="Simulated upload rate in Mbit/s"
+    )
     parser.add_argument("--font", type=Path)
     parser.add_argument(
         "--start-at", help="Start at the first stable frame containing this text"
@@ -279,9 +331,29 @@ def main():
         parser.error(f"{args.binary} not found. Build the PR checkout first.")
     if not 1 <= args.columns <= 240 or not 1 <= args.rows <= 80:
         parser.error("Use a viewport between 1x1 and 240x80")
+    if args.max_duration <= 0:
+        parser.error("Use a positive --max-duration")
+    if args.down_mbit <= 0 or args.up_mbit <= 0:
+        parser.error("Use positive --down-mbit and --up-mbit rates")
+    # Each sample also pays request setup on top of the transfer time, which
+    # matters for the small payloads where the paced transfer is quick.
+    setup = 0.02 * 2 * DEFAULT_SAMPLES
+    estimated = setup + sum(
+        DEFAULT_SAMPLES * size * 8 / 1e6 * (1 / args.down_mbit + 1 / args.up_mbit)
+        for size in SIZES.values()
+        if size <= SIZES[args.max_payload_size]
+    )
+    if estimated > args.max_duration:
+        print(
+            f"warning: {args.max_payload_size} at {args.down_mbit:g}/{args.up_mbit:g} "
+            f"Mbit/s is estimated to take {estimated:.0f} s, exceeding the CLI's "
+            f"{args.max_duration} s deadline. Lower --max-payload-size or raise "
+            "--max-duration.",
+            file=sys.stderr,
+        )
 
     font = load_font(args.font)
-    with Fixture(args.scenario) as server:
+    with Fixture(args.scenario, args.down_mbit, args.up_mbit) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -289,13 +361,22 @@ def main():
             flags = [
                 "--max-payload-size",
                 args.max_payload_size,
+                "--max-duration",
+                str(args.max_duration),
                 "--disable-dynamic-max-payload-size",
                 "--server",
                 url,
             ]
-            prompt = f"$ cfspeedtest --max-payload-size {args.max_payload_size} \\\r\n    --disable-dynamic-max-payload-size --server {url}\r\n"
+            prompt = (
+                f"$ cfspeedtest --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
+                f"    --disable-dynamic-max-payload-size --server {url}\r\n"
+            )
             code, frames = capture(
-                [str(args.binary.resolve()), *flags], prompt, args.columns, args.rows
+                [str(args.binary.resolve()), *flags],
+                prompt,
+                args.columns,
+                args.rows,
+                args.max_duration,
             )
             if not frames:
                 raise RuntimeError("The CLI produced no output")
