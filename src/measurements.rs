@@ -194,10 +194,10 @@ pub(crate) fn log_measurements(
         stdout::print_line(format_args!("\nSummary Statistics"));
         if verbose {
             stdout::print_line(format_args!(
-                "Type     Payload |  min/max/avg in mbit/s | attempts/success/skipped",
+                "Type     Payload |  min/max/avg in Mbit/s | attempts/success/skipped",
             ));
         } else {
-            stdout::print_line(format_args!("Type     Payload |  min/max/avg in mbit/s"));
+            stdout::print_line(format_args!("Type     Payload |  min/max/avg in Mbit/s"));
         }
     }
     let mut stat_measurements: Vec<StatMeasurement> = Vec::new();
