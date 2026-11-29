@@ -305,6 +305,7 @@ def main():
         "--scenario", choices=("clean", "retry", "partial"), default="clean"
     )
     parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="10m")
+    parser.add_argument("--bytes", action="store_true", help="Show throughput in MB/s")
     parser.add_argument(
         "--max-duration",
         type=int,
@@ -367,8 +368,12 @@ def main():
                 "--server",
                 url,
             ]
+            unit_flag = ""
+            if args.bytes:
+                flags.insert(0, "--bytes")
+                unit_flag = " --bytes"
             prompt = (
-                f"$ cfspeedtest --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
+                f"$ cfspeedtest{unit_flag} --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
                 f"    --disable-dynamic-max-payload-size --server {url}\r\n"
             )
             code, frames = capture(

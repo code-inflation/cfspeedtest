@@ -111,6 +111,61 @@ fn redirected_human_output_has_no_progress() {
 }
 
 #[test]
+fn redirected_bytes_output_labels_throughput_without_redraws() {
+    let server = Server::new(Response::normal);
+    let output = server
+        .command(&[
+            "--bytes",
+            "-o",
+            "stdout",
+            "--verbose",
+            "--nr-latency-tests",
+            "1",
+        ])
+        .env("TERM", "xterm")
+        .env("RUST_LOG", "off")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stdout.contains("min/max/avg in MB/s | attempts/success/skipped"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Download  100KB"), "{stdout}");
+    assert!(
+        stdout.contains("Avg GET request latency") && stdout.contains("ms"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Mbit/s"), "{stdout}");
+    assert!(!stdout.contains("Last sample:"), "{stdout}");
+    assert!(!stdout.contains(['\r', '\x1b']), "{stdout:?}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn bytes_is_rejected_with_machine_readable_output_before_any_request() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let server = Server::new(move |path| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Response::normal(path)
+    });
+    for format in ["csv", "json", "json-pretty"] {
+        let output = run_piped(&server, &["--bytes", "-o", format]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{format}: {stderr}");
+        assert!(
+            stderr.contains("--bytes is only available with human-readable output"),
+            "{format}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{format}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn human_output_explains_partial_results() {
     let downloads = AtomicUsize::new(0);
     let server = Server::new(move |path| {

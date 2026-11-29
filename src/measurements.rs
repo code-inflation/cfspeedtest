@@ -11,6 +11,36 @@ use std::{
     io::{self, Write},
 };
 
+/// Decimal throughput unit used in human-readable output.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ThroughputUnit {
+    /// Megabits per second (Mbit/s).
+    #[default]
+    Megabits,
+    /// Megabytes per second (MB/s).
+    Megabytes,
+}
+
+impl ThroughputUnit {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Megabits => "Mbit/s",
+            Self::Megabytes => "MB/s",
+        }
+    }
+
+    pub(crate) fn convert(self, mbits_per_second: f64) -> f64 {
+        match self {
+            Self::Megabits => mbits_per_second,
+            Self::Megabytes => mbits_per_second / 8.0,
+        }
+    }
+
+    fn display_stats(self, (min, q1, median, q3, max, avg): ThroughputStats) -> [f64; 6] {
+        [min, q1, median, q3, max, avg].map(|rate| self.convert(rate))
+    }
+}
+
 #[derive(Serialize)]
 struct StatMeasurement {
     test_type: TestType,
@@ -112,13 +142,15 @@ pub(crate) mod transfer_columns {
 /// A running summary for interactive output. Each payload is rendered once.
 pub(crate) struct TransferTable {
     verbose: bool,
+    unit: ThroughputUnit,
     started: bool,
 }
 
 impl TransferTable {
-    pub(crate) fn new(verbose: bool) -> Self {
+    pub(crate) fn new(verbose: bool, unit: ThroughputUnit) -> Self {
         Self {
             verbose,
+            unit,
             started: false,
         }
     }
@@ -139,7 +171,10 @@ impl TransferTable {
             .chars()
             .map(|c| if c == '|' { '+' } else { '-' })
             .collect();
-        format!("Speed test results (Mbit/s)\n\n{header}\n{rule}\n")
+        format!(
+            "Speed test results ({})\n\n{header}\n{rule}\n",
+            self.unit.label()
+        )
     }
 
     pub(crate) fn print_row(&self, attempts: &PayloadAttemptStats, samples: &[Measurement]) {
@@ -147,10 +182,11 @@ impl TransferTable {
     }
 
     fn render_row(&self, attempts: &PayloadAttemptStats, samples: &[Measurement]) -> String {
-        let stats = calc_stats(samples.iter().map(|sample| sample.mbit).collect());
+        let stats = calc_stats(samples.iter().map(|sample| sample.mbit).collect())
+            .map(|stats| self.unit.display_stats(stats));
         let [avg, min, max] = stats.map_or_else(
             || ["N/A".to_owned(), "N/A".to_owned(), "N/A".to_owned()],
-            |(min, _, _, _, max, avg)| [avg, min, max].map(format_table_rate),
+            |[min, _, _, _, max, avg]| [avg, min, max].map(format_table_rate),
         );
         let label = transfer_columns::payload_label(attempts.test_type, attempts.payload_size);
         let count = format!("{}/{}", attempts.successes, attempts.target_successes);
@@ -163,7 +199,7 @@ impl TransferTable {
         }
         output.push('\n');
         if self.verbose {
-            if let Some((min, q1, median, q3, max, _)) = stats {
+            if let Some([min, q1, median, q3, max, _]) = stats {
                 let plot = boxplot::render_plot(min, q1, median, q3, max);
                 output.push_str(&format!("{plot}\n\n"));
             }
@@ -187,18 +223,21 @@ pub(crate) fn log_measurements(
     payload_sizes: Vec<usize>,
     verbose: bool,
     output_format: OutputFormat,
+    throughput_unit: ThroughputUnit,
 ) {
     let measurements = &report.measurements;
     let payload_attempt_stats = &report.payload_attempt_stats;
     if output_format == OutputFormat::StdOut {
         stdout::print_line(format_args!("\nSummary Statistics"));
-        if verbose {
-            stdout::print_line(format_args!(
-                "Type     Payload |  min/max/avg in Mbit/s | attempts/success/skipped",
-            ));
+        let label = throughput_unit.label();
+        let counts = if verbose {
+            " | attempts/success/skipped"
         } else {
-            stdout::print_line(format_args!("Type     Payload |  min/max/avg in Mbit/s"));
-        }
+            ""
+        };
+        stdout::print_line(format_args!(
+            "Type     Payload |  min/max/avg in {label}{counts}"
+        ));
     }
     let mut stat_measurements: Vec<StatMeasurement> = Vec::new();
     let mut test_types = measurements
@@ -216,6 +255,7 @@ pub(crate) fn log_measurements(
             payload_sizes.clone(),
             verbose,
             output_format,
+            throughput_unit,
             *test_type,
         ))
     });
@@ -307,6 +347,7 @@ fn log_measurements_by_test_type(
     payload_sizes: Vec<usize>,
     verbose: bool,
     output_format: OutputFormat,
+    throughput_unit: ThroughputUnit,
     test_type: TestType,
 ) -> Vec<StatMeasurement> {
     let mut stat_measurements: Vec<StatMeasurement> = Vec::new();
@@ -333,9 +374,7 @@ fn log_measurements_by_test_type(
         let formatted_payload = format_bytes(payload_size);
         let fmt_test_type = format!("{test_type:?}");
 
-        if !type_measurements.is_empty() {
-            let (min, q1, median, q3, max, avg) = calc_stats(type_measurements).unwrap();
-
+        if let Some(stats @ (min, q1, median, q3, max, avg)) = calc_stats(type_measurements) {
             stat_measurements.push(StatMeasurement {
                 test_type,
                 payload_size,
@@ -351,6 +390,7 @@ fn log_measurements_by_test_type(
                 target_successes,
             });
             if output_format == OutputFormat::StdOut {
+                let [min, q1, median, q3, max, avg] = throughput_unit.display_stats(stats);
                 if verbose {
                     stdout::print_line(format_args!(
                         "{fmt_test_type:<9} {formatted_payload:<7}|  min {min:<7.2} max {max:<7.2} avg {avg:<7.2} | {attempts:>3}/{successes:>3}/{skipped:>3}"
@@ -402,7 +442,9 @@ fn log_measurements_by_test_type(
     stat_measurements
 }
 
-fn calc_stats(mbit_measurements: Vec<f64>) -> Option<(f64, f64, f64, f64, f64, f64)> {
+type ThroughputStats = (f64, f64, f64, f64, f64, f64);
+
+fn calc_stats(mbit_measurements: Vec<f64>) -> Option<ThroughputStats> {
     log::debug!("calc_stats for mbit_measurements {mbit_measurements:?}");
     let length = mbit_measurements.len();
     if length == 0 {
@@ -475,7 +517,7 @@ mod tests {
 
     #[test]
     fn interactive_table_aligns_dividers_and_keeps_partial_and_empty_payloads() {
-        let table = TransferTable::new(false);
+        let table = TransferTable::new(false, ThroughputUnit::Megabits);
         let partial = PayloadAttemptStats {
             test_type: TestType::Download,
             payload_size: 100_000,
@@ -515,6 +557,68 @@ mod tests {
             table.render_row(&empty, &[]),
             "Upload       1 MB  |       N/A      N/A      N/A  |      0/3\n"
         );
+    }
+
+    #[test]
+    fn byte_display_converts_table_statistics_and_boxplot_axis() {
+        let table = TransferTable::new(true, ThroughputUnit::Megabytes);
+        let attempts = PayloadAttemptStats {
+            test_type: TestType::Download,
+            payload_size: 100_000,
+            attempts: 2,
+            successes: 2,
+            skipped: 0,
+            target_successes: 2,
+        };
+        let samples = [60.0, 100.0].map(|mbit| Measurement {
+            test_type: attempts.test_type,
+            payload_size: attempts.payload_size,
+            mbit,
+        });
+        assert!(table
+            .render_header()
+            .starts_with("Speed test results (MB/s)\n"));
+        let row = table.render_row(&attempts, &samples);
+        let mut lines = row.lines();
+        assert_eq!(
+            lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["Download", "100", "KB", "|", "10.00", "7.50", "12.50", "|", "2/2", "2", "0"]
+        );
+        let axis = lines.nth(1).unwrap();
+        assert_eq!(
+            axis.split_whitespace().collect::<Vec<_>>(),
+            ["7.50", "10.00", "12.50"]
+        );
+    }
+
+    #[test]
+    fn machine_statistics_always_use_megabits() {
+        let sample = Measurement {
+            test_type: TestType::Download,
+            payload_size: 100_000,
+            mbit: 100.0,
+        };
+        for format in [
+            OutputFormat::Csv,
+            OutputFormat::Json,
+            OutputFormat::JsonPretty,
+        ] {
+            let stats = log_measurements_by_test_type(
+                std::slice::from_ref(&sample),
+                &[],
+                vec![sample.payload_size],
+                false,
+                format,
+                ThroughputUnit::Megabytes,
+                sample.test_type,
+            );
+            assert_eq!(stats.len(), 1);
+            let stat = &stats[0];
+            assert_eq!(
+                [stat.min, stat.q1, stat.median, stat.q3, stat.max, stat.avg],
+                [Some(100.0); 6]
+            );
+        }
     }
 
     #[test]

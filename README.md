@@ -48,6 +48,8 @@ Options:
           Test upload speed only
       --generate-completion <COMPLETION>
           Generate shell completion script for the specified shell [possible values: bash, elvish, fish, powershell, zsh]
+      --bytes
+          Show human-readable throughput in MB/s instead of Mbit/s
       --server <SERVER>
           Base URL of a compatible Cloudflare speed-test service [default: https://speed.cloudflare.com]
       --max-duration <MAX_DURATION>
@@ -67,6 +69,8 @@ Example with json-pretty output:
 ![Start of the JSON document printed by cfspeedtest --output-format json-pretty.](https://github.com/user-attachments/assets/5a46f069-dda0-46b3-a6b8-eef4a71e4ce2)
 
 In human-readable mode, live progress is shown on stderr only when it is a terminal. When both stdout and stderr are terminals, each completed transfer size adds a row to the results table. Redirecting stdout keeps the end-of-run summary instead, without progress redraws. CSV and JSON modes never draw a progress bar.
+
+Use `cfspeedtest --bytes` to show throughput in decimal megabytes per second (`MB/s`) in the live display and summary. For example, `100 Mbit/s` is `12.50 MB/s`. The default is decimal megabits per second (`Mbit/s`). Throughput values in CSV, JSON, and JSON-pretty are always in `Mbit/s`; these formats cannot be combined with `--bytes`.
 
 ### Run limits and failures
 

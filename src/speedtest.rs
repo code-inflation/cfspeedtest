@@ -2,7 +2,7 @@ use crate::measurements::format_bytes;
 use crate::measurements::log_measurements;
 use crate::measurements::Measurement;
 use crate::measurements::PayloadAttemptStats;
-use crate::measurements::{transfer_columns, TransferTable};
+use crate::measurements::{transfer_columns, ThroughputUnit, TransferTable};
 use crate::progress::{print_progress, Progress};
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
@@ -43,6 +43,7 @@ const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(3);
 struct RetryRunOptions {
     nr_tests: u32,
     output_format: OutputFormat,
+    throughput_unit: ThroughputUnit,
     disable_dynamic_max_payload_size: bool,
 }
 
@@ -123,6 +124,17 @@ pub fn speed_test_with_config(
     options: SpeedTestCLIOptions,
     config: RunConfig,
 ) -> SpeedTestReport {
+    speed_test_with_config_and_unit(client, options, config, ThroughputUnit::default())
+}
+
+/// Like [`speed_test_with_config`], with a unit for human-readable throughput.
+/// Returned samples and machine-readable output always use Mbit/s.
+pub fn speed_test_with_config_and_unit(
+    client: Client,
+    options: SpeedTestCLIOptions,
+    config: RunConfig,
+    throughput_unit: ThroughputUnit,
+) -> SpeedTestReport {
     let mut control = RunControl::new(config);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
     let metadata = if let Some(timeout) = control.request_timeout() {
@@ -151,13 +163,14 @@ pub fn speed_test_with_config(
     let retry_options = RetryRunOptions {
         nr_tests: options.nr_tests,
         output_format: options.output_format,
+        throughput_unit,
         disable_dynamic_max_payload_size: options.disable_dynamic_max_payload_size,
     };
     // Keep the end-of-run summary when output is redirected or logging is enabled.
     let interactive = Progress::allows_live_output(options.output_format)
         && io::stdout().is_terminal()
         && io::stderr().is_terminal();
-    let mut table = interactive.then(|| TransferTable::new(options.verbose));
+    let mut table = interactive.then(|| TransferTable::new(options.verbose, throughput_unit));
     let mut measurements = Vec::new();
     let mut payload_attempt_stats = Vec::new();
     let cancelled = control.config.cancelled.clone();
@@ -210,6 +223,7 @@ pub fn speed_test_with_config(
             payload_sizes,
             options.verbose,
             options.output_format,
+            throughput_unit,
         );
     }
     report
@@ -465,6 +479,7 @@ pub fn run_tests_with_retries(
         RetryRunOptions {
             nr_tests,
             output_format,
+            throughput_unit: ThroughputUnit::default(),
             disable_dynamic_max_payload_size,
         },
         &mut control,
@@ -579,8 +594,11 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     successes += 1;
                     progress.set_position(successes);
                     progress.set_status(|| {
+                        let unit = options.throughput_unit;
                         format!(
-                            "> Last sample: {mbits:.2} Mbit/s in {} ms",
+                            "> Last sample: {:.2} {} in {} ms",
+                            unit.convert(mbits),
+                            unit.label(),
                             duration.as_millis()
                         )
                     });
@@ -1410,6 +1428,7 @@ mod tests {
             RetryRunOptions {
                 nr_tests: 1,
                 output_format: OutputFormat::None,
+                throughput_unit: ThroughputUnit::default(),
                 disable_dynamic_max_payload_size: true,
             },
             &base_url,
@@ -1464,6 +1483,7 @@ mod tests {
             RetryRunOptions {
                 nr_tests: 6,
                 output_format: OutputFormat::None,
+                throughput_unit: ThroughputUnit::default(),
                 disable_dynamic_max_payload_size: true,
             },
             &base_url,
@@ -1535,6 +1555,7 @@ mod tests {
             RetryRunOptions {
                 nr_tests: 2,
                 output_format: OutputFormat::None,
+                throughput_unit: ThroughputUnit::default(),
                 disable_dynamic_max_payload_size: true,
             },
             &base_url,
@@ -1585,6 +1606,7 @@ mod tests {
             RetryRunOptions {
                 nr_tests: 2,
                 output_format: OutputFormat::None,
+                throughput_unit: ThroughputUnit::default(),
                 disable_dynamic_max_payload_size: true,
             },
             &base_url,
@@ -1622,6 +1644,7 @@ mod tests {
             RetryRunOptions {
                 nr_tests: 2,
                 output_format: OutputFormat::None,
+                throughput_unit: ThroughputUnit::default(),
                 disable_dynamic_max_payload_size: true,
             },
             &base_url,
@@ -1670,6 +1693,7 @@ mod tests {
         let options = RetryRunOptions {
             nr_tests: 1,
             output_format: OutputFormat::None,
+            throughput_unit: ThroughputUnit::default(),
             disable_dynamic_max_payload_size: true,
         };
         let delays = std::cell::RefCell::new(Vec::new());

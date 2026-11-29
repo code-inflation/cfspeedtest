@@ -156,6 +156,10 @@ fn shows_retry_during_backoff_without_counting_it_as_a_sample() {
     );
 
     let transcript = text(&chunks);
+    assert!(
+        transcript.contains("Speed test results (Mbit/s)"),
+        "{transcript:?}"
+    );
     let completed_row = "Download   100 KB  |";
     assert_eq!(
         transcript.matches(completed_row).count(),
@@ -227,6 +231,35 @@ fn ctrl_c_replaces_the_live_row_with_one_partial_result() {
     assert!(rows[0].starts_with("Download   100 KB  |"), "{screen}");
     assert!(rows[0].ends_with("1/3"), "{screen}");
     assert!(screen.contains("Run stopped: Cancelled"), "{screen}");
+}
+
+#[test]
+fn shows_bytes_in_live_status_and_results_table() {
+    let server = Server::new(|path| {
+        let mut response = Response::normal(path);
+        if path == "/__down?bytes=100000" {
+            // Allow successive progress draws to show the preceding sample.
+            response.delay = Duration::from_millis(150);
+        }
+        response
+    });
+    let command = server.command(&["-o", "stdout", "-n", "3", "--bytes"]);
+    let transcript = text(&terminal_output(command, None));
+    assert!(
+        transcript.contains("Speed test results (MB/s)"),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript
+            .lines()
+            .any(|line| line.contains("Last sample:") && line.contains("MB/s in")),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript.contains("Download   100 KB  |"),
+        "{transcript:?}"
+    );
+    assert!(!transcript.contains("Mbit/s"), "{transcript:?}");
 }
 
 #[test]
