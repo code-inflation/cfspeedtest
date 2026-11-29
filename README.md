@@ -61,10 +61,10 @@ Options:
 ```
 
 Example usage:  
-![Terminal recording of cfspeedtest with no arguments, showing the progress bar and the results table.](https://github.com/user-attachments/assets/bbeba1f2-c872-403a-ab9d-2e4b35dd171e)
+![Terminal recording showing all eight transfer rows with the progress bar.](https://github.com/user-attachments/assets/03f87e7d-d8af-4bc9-a1de-ee09840d684d)
 
 Example with json-pretty output:  
-![Start of the JSON document printed by cfspeedtest --output-format json-pretty.](https://github.com/user-attachments/assets/667ff00e-ded4-407c-9746-32d812baf626)
+![Start of the JSON document printed by cfspeedtest --output-format json-pretty.](https://github.com/user-attachments/assets/563166f2-79a7-4bbc-aa36-aefa3e953cf3)
 
 In human-readable mode, live progress is shown on stderr only when it is a terminal. When both stdout and stderr are terminals, each completed transfer size adds a row to the results table. Redirecting stdout keeps the end-of-run summary instead, without progress redraws. CSV and JSON modes never draw a progress bar.
 
