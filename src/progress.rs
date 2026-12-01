@@ -1,7 +1,7 @@
 use crate::{measurements::transfer_columns, stdout, OutputFormat};
-use console::{measure_text_width, Term};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
-use std::{borrow::Cow, fmt};
+use console::{is_dumb, measure_text_width, Term};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle, TermLike};
+use std::{borrow::Cow, fmt, io};
 
 pub fn print_progress(name: &str, curr: u32, max: u32) {
     const BAR_LEN: u32 = 30;
@@ -35,11 +35,13 @@ impl Progress {
         if !Self::allows_live_output(output_format) || len == 0 {
             return Self(None);
         }
-        let target = ProgressDrawTarget::stderr();
-        if target.is_hidden() {
+        let terminal = Term::buffered_stderr();
+        if !terminal.is_term() || is_dumb() {
             return Self(None);
         }
-        let columns = usize::from(Term::stderr().size().1);
+        let columns = usize::from(terminal.size().1);
+        let target =
+            ProgressDrawTarget::term_like_with_hz(Box::new(ProgressTerminal(terminal)), 20);
         let table_label = table_label.filter(|_| columns >= transfer_columns::ROW_WIDTH);
         let aligned = table_label.is_some();
         let (label, template) = if let Some(label) = table_label {
@@ -96,6 +98,54 @@ impl Progress {
         if let Some(bar) = self.0 {
             bar.finish_and_clear();
         }
+    }
+}
+
+#[derive(Debug)]
+struct ProgressTerminal(Term);
+
+impl TermLike for ProgressTerminal {
+    fn width(&self) -> u16 {
+        self.0.size().1
+    }
+
+    fn height(&self) -> u16 {
+        self.0.size().0
+    }
+
+    fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+        self.0.move_cursor_up(n)
+    }
+
+    fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+        self.0.move_cursor_down(n)
+    }
+
+    fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+        self.0.move_cursor_right(n)
+    }
+
+    fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+        self.0.move_cursor_left(n)
+    }
+
+    fn write_line(&self, s: &str) -> io::Result<()> {
+        self.0.write_line(s)
+    }
+
+    fn write_str(&self, s: &str) -> io::Result<()> {
+        self.0.write_str(s)
+    }
+
+    fn clear_line(&self) -> io::Result<()> {
+        self.0.clear_line()
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        // Indicatif pads to the right margin. Cancel the pending wrap on the
+        // last line so an echoed ^C cannot move the cursor down before cleanup.
+        self.0.write_str("\r")?;
+        self.0.flush()
     }
 }
 
