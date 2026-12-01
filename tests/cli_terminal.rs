@@ -3,20 +3,31 @@
 mod support;
 
 use nix::pty::{openpty, Winsize};
+use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg, SpecialCharacterIndices};
 use std::cell::Cell;
 use std::fs::File;
-use std::io::{self, Read};
-use std::process::Command;
+use std::io::{self, Read, Write};
+use std::num::NonZeroU16;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{finish, Response, Server};
 
-fn terminal_output(mut command: Command, log_filter: Option<&str>) -> Vec<(Instant, Vec<u8>)> {
+const ROWS: u16 = 30;
+const COLUMNS: u16 = 100;
+type TerminalChunks = Vec<(Instant, Vec<u8>)>;
+
+fn terminal_run(
+    mut command: Command,
+    log_filter: Option<&str>,
+    interrupt_when: Option<&'static str>,
+) -> (ExitStatus, TerminalChunks) {
     let pty = openpty(
         &Winsize {
-            ws_row: 30,
-            ws_col: 100,
+            ws_row: ROWS,
+            ws_col: COLUMNS,
             ws_xpixel: 0,
             ws_ypixel: 0,
         },
@@ -24,6 +35,26 @@ fn terminal_output(mut command: Command, log_filter: Option<&str>) -> Vec<(Insta
     )
     .unwrap();
     let slave = File::from(pty.slave);
+    if interrupt_when.is_some() {
+        let mut settings = tcgetattr(&slave).unwrap();
+        settings
+            .local_flags
+            .insert(LocalFlags::ECHO | LocalFlags::ECHOCTL | LocalFlags::ISIG);
+        settings.control_chars[SpecialCharacterIndices::VINTR as usize] = 3;
+        tcsetattr(&slave, SetArg::TCSANOW, &settings).unwrap();
+        command.stdin(slave.try_clone().unwrap());
+        // Give the child a controlling terminal so the PTY generates SIGINT and
+        // echoes ^C, just as it would when typing Ctrl+C in a shell.
+        unsafe {
+            command.pre_exec(|| {
+                use nix::libc::{ioctl, setsid, STDIN_FILENO, TIOCSCTTY};
+                if setsid() == -1 || ioctl(STDIN_FILENO, TIOCSCTTY, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     command
         .stdout(slave.try_clone().unwrap())
         .stderr(slave)
@@ -39,11 +70,26 @@ fn terminal_output(mut command: Command, log_filter: Option<&str>) -> Vec<(Insta
     let reader = thread::spawn(move || {
         let mut master = File::from(pty.master);
         let mut chunks = Vec::new();
+        let mut interrupt_when = interrupt_when;
+        let mut pending = Vec::new();
         let mut buf = [0; 4096];
         loop {
             match master.read(&mut buf) {
                 Ok(0) => break, // macOS PTY EOF
-                Ok(size) => chunks.push((Instant::now(), buf[..size].to_vec())),
+                Ok(size) => {
+                    let bytes = &buf[..size];
+                    chunks.push((Instant::now(), bytes.to_vec()));
+                    if let Some(marker) = interrupt_when {
+                        pending.extend_from_slice(bytes);
+                        if pending
+                            .windows(marker.len())
+                            .any(|bytes| bytes == marker.as_bytes())
+                        {
+                            master.write_all(b"\x03").unwrap();
+                            interrupt_when = None;
+                        }
+                    }
+                }
                 Err(err) if err.raw_os_error() == Some(nix::libc::EIO) => break, // Linux PTY EOF
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => panic!("PTY read failed: {err}"),
@@ -52,13 +98,12 @@ fn terminal_output(mut command: Command, log_filter: Option<&str>) -> Vec<(Insta
         chunks
     });
     let output = finish(child, Duration::from_secs(8));
-    let chunks = reader.join().unwrap();
-    assert!(
-        output.status.success(),
-        "{}: {:?}",
-        output.status,
-        text(&chunks)
-    );
+    (output.status, reader.join().unwrap())
+}
+
+fn terminal_output(command: Command, log_filter: Option<&str>) -> TerminalChunks {
+    let (status, chunks) = terminal_run(command, log_filter, None);
+    assert!(status.success(), "{status}: {:?}", text(&chunks));
     chunks
 }
 
@@ -128,6 +173,60 @@ fn shows_retry_during_backoff_without_counting_it_as_a_sample() {
         "{after_row:?}"
     );
     assert!(!after_row.contains('\x1b'), "{after_row:?}");
+}
+
+#[test]
+fn ctrl_c_replaces_the_live_row_with_one_partial_result() {
+    let attempts = Cell::new(0);
+    let server = Server::new(move |path| {
+        if path == "/__down?bytes=100000" {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() > 1 {
+                let mut response = Response::new(429, "");
+                response.headers.push(("Retry-After".into(), "10".into()));
+                return response;
+            }
+        }
+        Response::normal(path)
+    });
+    // Cancel with a live two-line display and one successful sample. The retry
+    // wait keeps the display still until the terminal receives the keypress.
+    let (status, chunks) = terminal_run(
+        server.command(&["-o", "stdout", "-n", "3"]),
+        None,
+        Some("HTTP 429; retrying in 10s"),
+    );
+    let transcript = text(&chunks);
+    assert_eq!(status.code(), Some(130), "{transcript:?}");
+    let (before, after) = transcript
+        .split_once("^C")
+        .unwrap_or_else(|| panic!("No Ctrl+C echo: {transcript:?}"));
+    let mut terminal = vt100::Parser::new(
+        NonZeroU16::new(ROWS).unwrap(),
+        NonZeroU16::new(COLUMNS).unwrap(),
+        0,
+    );
+    terminal.process(before.as_bytes());
+    assert!(terminal
+        .screen()
+        .contents()
+        .contains("Download   100 KB  ["));
+    terminal.process(b"^C");
+    terminal.process(after.as_bytes());
+
+    let screen = terminal
+        .screen()
+        .rows(0, COLUMNS)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rows: Vec<_> = screen
+        .lines()
+        .filter(|line| line.starts_with("Download   100 KB"))
+        .collect();
+    assert_eq!(rows.len(), 1, "Final screen:\n{screen}");
+    assert!(rows[0].starts_with("Download   100 KB  |"), "{screen}");
+    assert!(rows[0].ends_with("1/3"), "{screen}");
+    assert!(screen.contains("Run stopped: Cancelled"), "{screen}");
 }
 
 #[test]

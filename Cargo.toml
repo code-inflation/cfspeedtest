@@ -29,3 +29,4 @@ indicatif = { version = "0.18", default-features = false, features = ["unicode-w
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 nix = { version = "0.32", features = ["term"] }
+vt100 = "=0.18.1"
