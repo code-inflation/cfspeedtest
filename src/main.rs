@@ -1,7 +1,8 @@
 mod diagnostics;
 
+use cfspeedtest::measurements::ThroughputUnit;
 use cfspeedtest::run::RunConfig;
-use cfspeedtest::speedtest::speed_test_with_config;
+use cfspeedtest::speedtest::speed_test_with_config_and_unit;
 use cfspeedtest::stdout;
 use cfspeedtest::{OutputFormat, SpeedTestCLIOptions};
 use clap::error::ErrorKind;
@@ -19,6 +20,9 @@ use std::time::Duration;
 struct CliOptions {
     #[command(flatten)]
     options: SpeedTestCLIOptions,
+    /// Show human-readable throughput in MB/s instead of Mbit/s
+    #[arg(long)]
+    bytes: bool,
     /// Base URL of a compatible Cloudflare speed-test service
     #[arg(long, default_value = "https://speed.cloudflare.com")]
     server: reqwest::Url,
@@ -74,6 +78,20 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off")).init();
     let cli = CliOptions::parse();
     let options = cli.options;
+    let human_output = options.output_format == OutputFormat::StdOut;
+    if cli.bytes && !human_output {
+        CliOptions::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "--bytes is only available with human-readable output (default or -o stdout)",
+            )
+            .exit();
+    }
+    let throughput_unit = if cli.bytes {
+        ThroughputUnit::Megabytes
+    } else {
+        ThroughputUnit::Megabits
+    };
     let local_address = local_address(&options);
 
     if let Some(generator) = options.completion {
@@ -111,11 +129,10 @@ fn main() -> ExitCode {
         eprintln!("Failed to install cancellation handler: {error}");
         return ExitCode::FAILURE;
     }
-    let human_output = options.output_format == OutputFormat::StdOut;
     if human_output {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
     }
-    let report = speed_test_with_config(client, options, config);
+    let report = speed_test_with_config_and_unit(client, options, config, throughput_unit);
     if human_output {
         // Diagnostics are best-effort and do not change the run's exit status.
         let _ = diagnostics::write_human(&report, io::stderr().lock());
