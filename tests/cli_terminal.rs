@@ -7,6 +7,7 @@ use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg, SpecialCharact
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::num::NonZeroU16;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
@@ -200,7 +201,11 @@ fn ctrl_c_replaces_the_live_row_with_one_partial_result() {
     let (before, after) = transcript
         .split_once("^C")
         .unwrap_or_else(|| panic!("No Ctrl+C echo: {transcript:?}"));
-    let mut terminal = vt100::Parser::new(ROWS, COLUMNS, 0);
+    let mut terminal = vt100::Parser::new(
+        NonZeroU16::new(ROWS).unwrap(),
+        NonZeroU16::new(COLUMNS).unwrap(),
+        0,
+    );
     terminal.process(before.as_bytes());
     assert!(terminal
         .screen()
