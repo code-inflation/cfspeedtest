@@ -40,7 +40,7 @@ impl OutputFormat {
 }
 
 /// Unofficial CLI for speed.cloudflare.com
-#[derive(Parser, Debug)]
+#[derive(Clone, Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct SpeedTestCLIOptions {
     /// Number of test runs per payload size.

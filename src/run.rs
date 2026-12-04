@@ -1,6 +1,6 @@
 //! Run outcomes and shared limits for metadata, latency, transfers, and retries.
 use crate::measurements::{Measurement, PayloadAttemptStats};
-use crate::speedtest::Metadata;
+use crate::speedtest::{Metadata, TestType};
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -154,7 +154,35 @@ impl SpeedTestReport {
     }
 }
 
-pub(crate) struct RunControl {
+/// Live updates from [`crate::speedtest::observe_speed_test`], in measurement order.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RunEvent {
+    Metadata(Metadata),
+    LatencyStarted {
+        target: u32,
+    },
+    /// A completed probe. A failed probe advances progress but has no sample.
+    LatencyAttempt {
+        ms: Option<f64>,
+    },
+    PayloadStarted {
+        direction: TestType,
+        bytes: usize,
+        target: u32,
+    },
+    /// A validated transfer sample for the current payload.
+    ThroughputSample {
+        mbps: f64,
+    },
+    Error(RunError),
+    /// A retry was reserved and the worker is about to sleep.
+    RetryWait(Duration),
+    PayloadFinished(PayloadAttemptStats),
+}
+
+pub(crate) struct RunControl<'a> {
+    observer: Option<&'a mut dyn FnMut(RunEvent)>,
     pub config: RunConfig,
     deadline: Instant,
     retry_wait: Duration,
@@ -162,13 +190,14 @@ pub(crate) struct RunControl {
     pub errors: Vec<RunError>,
 }
 
-impl RunControl {
+impl<'a> RunControl<'a> {
     pub fn new(config: RunConfig) -> Self {
         Self::new_at(config, Instant::now())
     }
 
     fn new_at(config: RunConfig, now: Instant) -> Self {
         Self {
+            observer: None,
             deadline: now.checked_add(config.max_duration).unwrap_or(now),
             config,
             retry_wait: Duration::ZERO,
@@ -221,12 +250,25 @@ impl RunControl {
         self.reserve_retry_at(delay, Instant::now())
     }
 
+    pub fn observing(mut self, observer: &'a mut dyn FnMut(RunEvent)) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    pub fn emit(&mut self, event: impl FnOnce() -> RunEvent) {
+        if let Some(observer) = &mut self.observer {
+            observer(event());
+        }
+    }
+
     pub fn record(&mut self, stage: &str, payload_size: Option<usize>, error: MeasurementError) {
-        self.errors.push(RunError {
+        let error = RunError {
             stage: stage.into(),
             payload_size,
             error,
-        });
+        };
+        self.emit(|| RunEvent::Error(error.clone()));
+        self.errors.push(error);
     }
 }
 
