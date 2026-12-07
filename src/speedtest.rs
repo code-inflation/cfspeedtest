@@ -6,7 +6,7 @@ use crate::measurements::{transfer_columns, ThroughputUnit, TransferTable};
 use crate::progress::{print_progress, Progress};
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
-    RunStatus, SpeedTestReport,
+    RunEvent, RunStatus, SpeedTestReport,
 };
 use crate::stdout;
 use crate::OutputFormat;
@@ -135,7 +135,33 @@ pub fn speed_test_with_config_and_unit(
     config: RunConfig,
     throughput_unit: ThroughputUnit,
 ) -> SpeedTestReport {
-    let mut control = RunControl::new(config);
+    run_speed_test(client, options, throughput_unit, RunControl::new(config))
+}
+
+/// Run the same measurements and return the same report as [`speed_test_with_config`],
+/// but emit updates on the calling thread instead of printing to the terminal.
+/// The observer should return promptly so it does not consume the run's time budget.
+pub fn observe_speed_test(
+    client: Client,
+    mut options: SpeedTestCLIOptions,
+    config: RunConfig,
+    mut observer: impl FnMut(RunEvent),
+) -> SpeedTestReport {
+    options.output_format = OutputFormat::None;
+    run_speed_test(
+        client,
+        options,
+        ThroughputUnit::default(),
+        RunControl::new(config).observing(&mut observer),
+    )
+}
+
+fn run_speed_test(
+    client: Client,
+    options: SpeedTestCLIOptions,
+    throughput_unit: ThroughputUnit,
+    mut control: RunControl<'_>,
+) -> SpeedTestReport {
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
     let metadata = if let Some(timeout) = control.request_timeout() {
         match fetch_metadata_request(&client, &base_url, Some(timeout)) {
@@ -148,8 +174,9 @@ pub fn speed_test_with_config_and_unit(
     } else {
         None
     };
-    if options.output_format == OutputFormat::StdOut {
-        if let Some(metadata) = &metadata {
+    if let Some(metadata) = &metadata {
+        control.emit(|| RunEvent::Metadata(metadata.clone()));
+        if options.output_format == OutputFormat::StdOut {
             stdout::print_line(format_args!("{metadata}"));
         }
     }
@@ -217,7 +244,7 @@ pub fn speed_test_with_config_and_unit(
         payload_attempt_stats,
         errors: control.errors,
     };
-    if table.is_none() {
+    if table.is_none() && options.output_format != OutputFormat::None {
         log_measurements(
             &report,
             payload_sizes,
@@ -271,18 +298,28 @@ fn run_latency_with_control(
     let mut report = LatencyReport::new(nr_latency_tests);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
     let progress = Progress::new(output_format, nr_latency_tests, "Latency", false, None);
+    if nr_latency_tests > 0 {
+        control.emit(|| RunEvent::LatencyStarted {
+            target: nr_latency_tests,
+        });
+    }
     for _ in 0..nr_latency_tests {
         let Some(timeout) = control.request_timeout() else {
             break;
         };
         report.attempts += 1;
-        match test_latency_request(client, &base_url, Some(timeout)) {
-            Ok(latency) => report.latency_measurements.push(latency),
+        let ms = match test_latency_request(client, &base_url, Some(timeout)) {
+            Ok(latency) => {
+                report.latency_measurements.push(latency);
+                Some(latency)
+            }
             Err(error) => {
                 control.record("latency", None, error.clone());
                 report.errors.push(error);
+                None
             }
-        }
+        };
+        control.emit(|| RunEvent::LatencyAttempt { ms });
         progress.set_position(report.attempts);
     }
     progress.clear();
@@ -530,6 +567,11 @@ fn run_tests_with_control<S: Fn(Duration)>(
             break;
         }
         log::debug!("running tests for payload_size {payload_size}");
+        control.emit(|| RunEvent::PayloadStarted {
+            direction: test_type,
+            bytes: payload_size,
+            target: options.nr_tests,
+        });
         let first_sample = measurements.len();
         let table_label = table.as_deref_mut().map(|table| {
             table.start();
@@ -592,6 +634,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
                         duration.as_millis(),
                     );
                     successes += 1;
+                    control.emit(|| RunEvent::ThroughputSample { mbps: mbits });
                     progress.set_position(successes);
                     progress.set_status(|| {
                         let unit = options.throughput_unit;
@@ -650,6 +693,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
                                 format_retry_eta(delay),
                             )
                         });
+                        control.emit(|| RunEvent::RetryWait(delay));
                         sleep_fn(delay);
                     }
                 }
@@ -703,6 +747,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
         if let Some(table) = table.as_deref() {
             table.print_row(&stats, &measurements[first_sample..]);
         }
+        control.emit(|| RunEvent::PayloadFinished(stats.clone()));
         payload_attempt_stats.push(stats);
         if !options.disable_dynamic_max_payload_size && duration > TIME_THRESHOLD {
             log::info!("Exceeded threshold");
