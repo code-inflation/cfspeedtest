@@ -48,7 +48,7 @@ fn terminal_run(
         unsafe {
             command.pre_exec(|| {
                 use nix::libc::{ioctl, setsid, STDIN_FILENO, TIOCSCTTY};
-                if setsid() == -1 || ioctl(STDIN_FILENO, TIOCSCTTY, 0) == -1 {
+                if setsid() == -1 || ioctl(STDIN_FILENO, TIOCSCTTY as _, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
