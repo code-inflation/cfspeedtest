@@ -30,6 +30,13 @@ jobs:
     - name: Run CLI
       run: cargo run
 
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run tests
+        run: cargo test --locked --verbose
+
   docker-build-amd64:
     runs-on: ubuntu-latest
     steps:
