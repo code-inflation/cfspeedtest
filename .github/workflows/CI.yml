@@ -36,6 +36,14 @@ jobs:
       - uses: actions/checkout@v7
       - name: Run tests
         run: cargo test --locked --verbose
+      - name: Run example - simple_speedtest
+        run: cargo run --example simple_speedtest
+      - name: Run example - download_test
+        run: cargo run --example download_test
+      - name: Run example - latency_test
+        run: cargo run --example latency_test
+      - name: Run CLI
+        run: cargo run
 
   docker-build-amd64:
     runs-on: ubuntu-latest
