@@ -328,11 +328,22 @@ fn upload_body_timeout_is_not_success() {
         }
         response
     });
-    let output = run_piped(&server, &["--upload-only", "--max-duration", "1"]);
-    let report = json(&output);
-    assert_eq!(report["speed_measurements"][0]["successes"], 0, "{report}");
-    assert_eq!(report["stop_reason"], "deadline");
-    assert_eq!(output.status.code(), Some(1));
+    for parallel in ["1", "3"] {
+        let output = run_piped(
+            &server,
+            &[
+                "--upload-only",
+                "--max-duration",
+                "1",
+                "--parallel",
+                parallel,
+            ],
+        );
+        let report = json(&output);
+        assert_eq!(report["speed_measurements"][0]["successes"], 0, "{report}");
+        assert_eq!(report["stop_reason"], "deadline");
+        assert_eq!(output.status.code(), Some(1));
+    }
 }
 
 #[test]
@@ -681,29 +692,104 @@ fn parallel_streams_overlap_and_aggregate_throughput() {
 }
 
 #[test]
-fn parallel_upload_streams_share_payload_and_complete() {
-    let server = Server::new(Response::normal);
+fn parallel_upload_timing_excludes_response_body_delay() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let delay = Duration::from_millis(750);
+    let server = Server::new(move |path| {
+        if path == "/__up" {
+            observed.fetch_add(1, Ordering::SeqCst);
+            let mut response = Response::new(200, "ok");
+            response.delay = delay;
+            response
+        } else {
+            Response::normal(path)
+        }
+    });
     let output = run_piped(&server, &["--upload-only", "--parallel", "3"]);
     assert_eq!(output.status.code(), Some(0));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
     let report = json(&output);
     let stats = &report["speed_measurements"][0];
     assert_eq!(stats["attempts"], 1);
     assert_eq!(stats["successes"], 1);
-    assert_eq!(stats["skipped"], 0);
-    assert!(stats["avg"].as_f64().unwrap() > 0.0);
-    assert_eq!(report["status"], "complete");
+    let mbits_with_body_delay = 3.0 * 0.8 / delay.as_secs_f64();
+    assert!(
+        stats["avg"].as_f64().unwrap() > mbits_with_body_delay,
+        "{stats}"
+    );
+}
+
+#[test]
+fn parallel_upload_preserves_early_429_and_retry_after() {
+    let server = Server::with_early_response(Response::normal, |path, length| {
+        // Reject a large upload without first reading it. Reading the complete
+        // request can hide errors specific to an interrupted streaming body.
+        (path == "/__up" && length == 10_000_000).then(|| {
+            let mut response = Response::new(429, "retry later");
+            response.headers.push(("Retry-After".into(), "60".into()));
+            response
+        })
+    });
+    let output = run_piped(
+        &server,
+        &[
+            "--upload-only",
+            "--parallel",
+            "3",
+            "-m",
+            "10m",
+            "--max-retry-wait",
+            "1",
+            "--disable-dynamic-max-payload-size",
+        ],
+    );
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(3), "{report}");
+    assert_eq!(report["stop_reason"], "retry_budget", "{report}");
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(errors.iter().all(|e| e["status_code"] == 429), "{errors:?}");
+}
+
+#[test]
+fn parallel_upload_can_replay_body_on_redirect() {
+    let redirected = Arc::new(AtomicUsize::new(0));
+    let observed = redirected.clone();
+    let server = Server::new(move |path| match path {
+        "/__up" => {
+            let mut response = Response::new(307, "");
+            response
+                .headers
+                .push(("Location".into(), "/upload-target".into()));
+            response
+        }
+        "/upload-target" => {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Response::new(200, "ok")
+        }
+        _ => Response::normal(path),
+    });
+    let output = run_piped(&server, &["--upload-only", "--parallel", "3"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(redirected.load(Ordering::SeqCst), 3);
 }
 
 #[test]
 fn parallel_batch_failure_counts_each_stream_and_retries() {
-    // One of the three streams in the first batch returns 429; the batch is
+    // Two of the three streams in the first batch returns 429; the batch is
     // not a sample, every failed stream is reported, and the retry succeeds.
     let requests = Arc::new(AtomicUsize::new(0));
     let observed = requests.clone();
     let server = Server::new(move |path| {
         if path.starts_with("/__down") {
             let attempt = observed.fetch_add(1, Ordering::SeqCst);
-            if attempt < 3 {
+            if attempt < 2 {
                 let mut r = Response::new(429, "retry later");
                 r.headers.push(("Retry-After".into(), "0".into()));
                 return r;
@@ -718,7 +804,8 @@ fn parallel_batch_failure_counts_each_stream_and_retries() {
     assert_eq!(stats["attempts"], 2);
     assert_eq!(stats["successes"], 1);
     assert_eq!(stats["skipped"], 1);
-    assert_eq!(report["errors"].as_array().unwrap().len(), 3);
+    assert_eq!(report["errors"].as_array().unwrap().len(), 2);
+    assert_eq!(requests.load(Ordering::SeqCst), 6);
     assert_eq!(report["status"], "complete");
 }
 

@@ -11,6 +11,7 @@ use crate::run::{
 use crate::stdout;
 use crate::OutputFormat;
 use crate::SpeedTestCLIOptions;
+use bytes::Bytes;
 use jiff::ZonedDateTime;
 use log;
 use regex::Regex;
@@ -21,7 +22,7 @@ use std::{
     io::{self, IsTerminal},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, LazyLock,
+        LazyLock,
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -38,6 +39,25 @@ const TIME_THRESHOLD: Duration = Duration::from_secs(5);
 const MAX_ATTEMPT_FACTOR: u32 = 4;
 const RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(3);
+
+/// The number of concurrent throughput transfers in each sample. Defaults to one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferStreams(u32);
+
+impl TransferStreams {
+    pub const MAX: u32 = 64;
+
+    /// Returns `None` unless `count` is in `1..=Self::MAX`.
+    pub fn new(count: u32) -> Option<Self> {
+        (1..=Self::MAX).contains(&count).then_some(Self(count))
+    }
+}
+
+impl Default for TransferStreams {
+    fn default() -> Self {
+        Self(1)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct RetryRunOptions {
@@ -136,6 +156,25 @@ pub fn speed_test_with_config_and_unit(
     config: RunConfig,
     throughput_unit: ThroughputUnit,
 ) -> SpeedTestReport {
+    speed_test_with_transfer_streams(
+        client,
+        options,
+        config,
+        throughput_unit,
+        TransferStreams::default(),
+    )
+}
+
+/// Like [`speed_test_with_config_and_unit`], but with a configurable number of
+/// concurrent throughput transfers per sample. Latency probes stay sequential.
+/// A batch contributes one aggregate sample, and only if every stream succeeds.
+pub fn speed_test_with_transfer_streams(
+    client: Client,
+    options: SpeedTestCLIOptions,
+    config: RunConfig,
+    throughput_unit: ThroughputUnit,
+    streams: TransferStreams,
+) -> SpeedTestReport {
     let mut control = RunControl::new(config);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
     let metadata = if let Some(timeout) = control.request_timeout() {
@@ -163,7 +202,7 @@ pub fn speed_test_with_config_and_unit(
     let payload_sizes = PayloadSize::sizes_from_max(options.max_payload_size.clone());
     let retry_options = RetryRunOptions {
         nr_tests: options.nr_tests,
-        parallel: options.parallel,
+        parallel: streams.0,
         output_format: options.output_format,
         throughput_unit,
         disable_dynamic_max_payload_size: options.disable_dynamic_max_payload_size,
@@ -404,6 +443,7 @@ enum SampleOutcome {
         mbits: f64,
         duration: Duration,
         status_code: StatusCode,
+        finished_at: Instant,
     },
     RetryableFailure {
         duration: Duration,
@@ -556,6 +596,11 @@ fn run_tests_with_control<S: Fn(Duration)>(
             .saturating_mul(MAX_ATTEMPT_FACTOR)
             .max(options.nr_tests);
 
+        // A replayable Bytes body shares one allocation across all streams,
+        // samples, and retries at this payload size.
+        let shared_upload =
+            (max_attempts > 0 && options.parallel > 1 && test_type == TestType::Upload)
+                .then(|| Bytes::from(vec![1_u8; payload_size]));
         while successes < options.nr_tests && attempts < max_attempts {
             let Some(timeout) = control.request_timeout() else {
                 break;
@@ -572,6 +617,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
                 &base_url,
                 timeout,
                 options.parallel,
+                shared_upload.as_ref(),
             );
             // A parallel batch can fail on several streams at once; keep each
             // failure in the error history so diagnostics count real requests.
@@ -604,6 +650,7 @@ fn run_tests_with_control<S: Fn(Duration)>(
                     mbits,
                     duration,
                     status_code,
+                    ..
                 } => {
                     log::debug!(
                         "{test_type:?} {} success: status={} duration={}ms throughput={mbits:.2} Mbit/s",
@@ -733,6 +780,7 @@ fn run_round(
     base_url: &str,
     timeout: Duration,
     parallel: u32,
+    shared_upload: Option<&Bytes>,
 ) -> RoundOutcome {
     if parallel <= 1 {
         let outcome = match test_type {
@@ -759,16 +807,10 @@ fn run_round(
         return RoundOutcome { outcome, failures };
     }
 
-    // One upload buffer per payload size, shared by every stream. Readers keep
-    // memory bounded even at large payloads and high stream counts.
-    let shared_upload: Option<Arc<[u8]>> =
-        (test_type == TestType::Upload).then(|| vec![1_u8; payload_size].into());
-
     let start = Instant::now();
     let outcomes = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..parallel)
             .map(|_| {
-                let shared_upload = shared_upload.clone();
                 scope.spawn(move || match test_type {
                     TestType::Download => test_download_request(
                         client,
@@ -785,10 +827,7 @@ fn run_round(
                             OutputFormat::None,
                             base_url,
                             Some(timeout),
-                            reqwest::blocking::Body::sized(
-                                io::Cursor::new(body),
-                                payload_size as u64,
-                            ),
+                            body.clone().into(),
                         )
                     }
                 })
@@ -805,8 +844,7 @@ fn run_round(
             })
             .collect::<Vec<_>>()
     });
-    let elapsed = start.elapsed();
-    aggregate_parallel_outcomes(payload_size, parallel, elapsed, outcomes)
+    aggregate_parallel_outcomes(payload_size, parallel, start, outcomes)
 }
 
 /// Fold the outcomes of `parallel` concurrent streams into one batch sample.
@@ -815,20 +853,24 @@ fn run_round(
 fn aggregate_parallel_outcomes(
     payload_size: usize,
     parallel: u32,
-    elapsed: Duration,
+    start: Instant,
     outcomes: Vec<SampleOutcome>,
 ) -> RoundOutcome {
     let mut succeeded = 0_u32;
+    let mut finished_at = start;
     let mut status_code = StatusCode::OK;
     let mut failures = Vec::new();
     for outcome in outcomes {
         match outcome {
             SampleOutcome::Success {
-                status_code: code, ..
+                status_code: code,
+                finished_at: stream_finished_at,
+                ..
             } => {
                 if succeeded == 0 {
                     status_code = code;
                 }
+                finished_at = finished_at.max(stream_finished_at);
                 succeeded += 1;
             }
             failure => failures.push(failure),
@@ -865,6 +907,9 @@ fn aggregate_parallel_outcomes(
         }
     } else {
         debug_assert_eq!(succeeded, parallel);
+        // Wait for every response to be validated, but measure only through
+        // the last transfer completion (response headers for uploads).
+        let elapsed = finished_at.duration_since(start);
         let bytes = payload_size as u64 * u64::from(succeeded);
         let mbits = (bytes as f64 * 8.0 / 1_000_000.0) / elapsed.as_secs_f64();
         if !mbits.is_finite() || mbits <= 0.0 {
@@ -878,6 +923,7 @@ fn aggregate_parallel_outcomes(
                 mbits,
                 duration: elapsed,
                 status_code,
+                finished_at,
             }
         }
     };
@@ -967,10 +1013,11 @@ fn test_upload_request_with_body(
         }
     };
 
+    // Measure upload duration once response headers are available.
+    let finished_at = Instant::now();
+    let duration = finished_at.duration_since(start);
     let status_code = response.status();
     let retry_after = parse_retry_after(response.headers().get(RETRY_AFTER));
-    // Measure upload duration once response headers are available.
-    let duration = start.elapsed();
     // Validate completion after timing so response download time does not skew upload speed.
     let body_result = std::io::copy(&mut response, &mut std::io::sink());
     if !status_code.is_success() {
@@ -1016,6 +1063,7 @@ fn test_upload_request_with_body(
         mbits,
         duration,
         status_code,
+        finished_at,
     }
 }
 
@@ -1068,7 +1116,8 @@ fn test_download_request(
     let status_code = response.status();
     // Retain body errors and byte counts: a successful status alone is not a sample.
     let body_result = std::io::copy(&mut response, &mut std::io::sink());
-    let duration = start.elapsed();
+    let finished_at = Instant::now();
+    let duration = finished_at.duration_since(start);
     if !status_code.is_success() {
         if output_format == OutputFormat::StdOut {
             print_skipped_sample(duration, status_code, payload_size_bytes);
@@ -1125,6 +1174,7 @@ fn test_download_request(
         mbits,
         duration,
         status_code,
+        finished_at,
     }
 }
 
@@ -2293,11 +2343,12 @@ mod p1_regressions {
         );
     }
 
-    fn success(mbits: f64) -> SampleOutcome {
+    fn success(finished_at: Instant) -> SampleOutcome {
         SampleOutcome::Success {
-            mbits,
+            mbits: 16.0,
             duration: Duration::from_millis(10),
             status_code: StatusCode::OK,
+            finished_at,
         }
     }
 
@@ -2305,12 +2356,11 @@ mod p1_regressions {
     fn parallel_batch_aggregates_bytes_over_batch_wall_clock() {
         // 4 streams of 1 MB completing in 0.5 s is 64 Mbit/s, not 16 Mbit/s
         // (the per-stream average) or 64/4.
-        let round = aggregate_parallel_outcomes(
-            1_000_000,
-            4,
-            Duration::from_millis(500),
-            vec![success(16.0); 4],
-        );
+        let start = Instant::now();
+        let streams = [400, 500, 450, 450]
+            .map(|ms| success(start + Duration::from_millis(ms)))
+            .to_vec();
+        let round = aggregate_parallel_outcomes(1_000_000, 4, start, streams);
         match round.outcome {
             SampleOutcome::Success { mbits, .. } => assert!((mbits - 64.0).abs() < 1e-6, "{mbits}"),
             other => panic!("expected success, got {other:?}"),
@@ -2320,16 +2370,13 @@ mod p1_regressions {
 
     #[test]
     fn parallel_batch_keeps_first_success_status() {
-        let mut partial = success(16.0);
+        let start = Instant::now();
+        let end = start + Duration::from_millis(500);
+        let mut partial = success(end);
         if let SampleOutcome::Success { status_code, .. } = &mut partial {
             *status_code = StatusCode::PARTIAL_CONTENT;
         }
-        let round = aggregate_parallel_outcomes(
-            1_000_000,
-            2,
-            Duration::from_millis(500),
-            vec![partial, success(16.0)],
-        );
+        let round = aggregate_parallel_outcomes(1_000_000, 2, start, vec![partial, success(end)]);
         match round.outcome {
             SampleOutcome::Success { status_code, .. } => {
                 assert_eq!(status_code, StatusCode::PARTIAL_CONTENT);
@@ -2352,11 +2399,16 @@ mod p1_regressions {
             retry_after: Some(Duration::from_secs(1)),
             reason: "retryable HTTP status".into(),
         };
+        let start = Instant::now();
         let round = aggregate_parallel_outcomes(
             1_000_000,
             3,
-            Duration::from_millis(500),
-            vec![success(10.0), retryable, faster],
+            start,
+            vec![
+                success(start + Duration::from_millis(10)),
+                retryable,
+                faster,
+            ],
         );
         // The batch is retryable and keeps the longest server-requested delay.
         match round.outcome {
@@ -2373,7 +2425,7 @@ mod p1_regressions {
         let round = aggregate_parallel_outcomes(
             1_000_000,
             2,
-            Duration::from_millis(500),
+            Instant::now(),
             vec![
                 SampleOutcome::RetryableFailure {
                     duration: Duration::from_millis(10),

@@ -45,6 +45,13 @@ pub struct Server {
 
 impl Server {
     pub fn new(handler: impl Fn(&str) -> Response + Send + 'static) -> Self {
+        Self::with_early_response(handler, |_, _| None)
+    }
+
+    pub fn with_early_response(
+        handler: impl Fn(&str) -> Response + Send + 'static,
+        early_response: impl Fn(&str, usize) -> Option<Response> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -54,17 +61,22 @@ impl Server {
         // overlap. The handler stays serialized: fixtures use non-atomic
         // counters and ordered response sequences.
         let handler = Arc::new(Mutex::new(handler));
+        let early_response = Arc::new(Mutex::new(early_response));
         let handle = thread::spawn(move || {
             while active.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let handler = handler.clone();
+                        let early_response = early_response.clone();
                         let active = active.clone();
                         thread::spawn(move || {
-                            let Some(path) = read_request(&mut stream) else {
+                            let Some((path, early)) = read_request(&mut stream, |path, length| {
+                                early_response.lock().unwrap()(path, length)
+                            }) else {
                                 return;
                             };
-                            let response = handler.lock().unwrap()(&path);
+                            let responded_early = early.is_some();
+                            let response = early.unwrap_or_else(|| handler.lock().unwrap()(&path));
                             if response.disconnect {
                                 return;
                             }
@@ -86,6 +98,11 @@ impl Server {
                                 thread::sleep(Duration::from_millis(5));
                             }
                             let _ = stream.write_all(&response.body);
+                            if responded_early {
+                                // Give the client time to receive the response before
+                                // closing a socket with an unread request body.
+                                thread::sleep(Duration::from_millis(250));
+                            }
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -147,7 +164,10 @@ pub fn finish(mut child: Child, timeout: Duration) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<String> {
+fn read_request(
+    stream: &mut TcpStream,
+    early_response: impl FnOnce(&str, usize) -> Option<Response>,
+) -> Option<(String, Option<Response>)> {
     // On macOS, accepted sockets can inherit the listener's nonblocking mode.
     stream.set_nonblocking(false).unwrap();
     stream
@@ -171,6 +191,10 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
                 .filter_map(|l| l.split_once(':'))
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
                 .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+            let path = headers.split_whitespace().nth(1)?.to_owned();
+            if let Some(response) = early_response(&path, length) {
+                return Some((path, Some(response)));
+            }
             while bytes.len() < end + 4 + length {
                 let count = stream.read(&mut buf).ok()?;
                 if count == 0 {
@@ -178,7 +202,7 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
                 }
                 bytes.extend_from_slice(&buf[..count]);
             }
-            return headers.split_whitespace().nth(1).map(str::to_owned);
+            return Some((path, None));
         }
     }
 }

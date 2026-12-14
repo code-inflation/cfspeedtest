@@ -55,11 +55,6 @@ pub struct SpeedTestCLIOptions {
     #[arg(value_parser = parse_payload_size, short, long, default_value_t = PayloadSize::M25)]
     pub max_payload_size: PayloadSize,
 
-    /// Number of concurrent transfer streams per payload size. Values above 1 measure
-    /// aggregate throughput with parallel streams instead of one request at a time.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
-    pub parallel: u32,
-
     /// Set the output format [csv, json or json-pretty] >
     /// This silences all other output to stdout
     #[arg(value_parser = parse_output_format, short, long, default_value_t = OutputFormat::StdOut)]
@@ -180,7 +175,6 @@ mod tests {
     fn test_cli_options_should_download() {
         let mut options = SpeedTestCLIOptions {
             nr_tests: 10,
-            parallel: 1,
             nr_latency_tests: 25,
             max_payload_size: speedtest::PayloadSize::M25,
             output_format: OutputFormat::StdOut,
@@ -213,7 +207,6 @@ mod tests {
     fn test_cli_options_should_upload() {
         let mut options = SpeedTestCLIOptions {
             nr_tests: 10,
-            parallel: 1,
             nr_latency_tests: 25,
             max_payload_size: speedtest::PayloadSize::M25,
             output_format: OutputFormat::StdOut,
@@ -293,24 +286,5 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("1000 is not in 0..1000"));
-    }
-
-    #[test]
-    fn test_parallel_range_validation() {
-        let default = SpeedTestCLIOptions::try_parse_from(vec!["cfspeedtest"]).unwrap();
-        assert_eq!(default.parallel, 1);
-
-        for value in ["1", "64"] {
-            let parsed =
-                SpeedTestCLIOptions::try_parse_from(vec!["cfspeedtest", "--parallel", value])
-                    .unwrap();
-            assert_eq!(parsed.parallel.to_string(), value);
-        }
-
-        for value in ["0", "65"] {
-            let err = SpeedTestCLIOptions::try_parse_from(vec!["cfspeedtest", "--parallel", value])
-                .unwrap_err();
-            assert!(err.to_string().contains("is not in 1..=64"), "{err}");
-        }
     }
 }
