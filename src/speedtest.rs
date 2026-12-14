@@ -115,7 +115,7 @@ impl Display for Metadata {
 /// Use `speed_test_with_config` for explicit outcomes, latency, errors, and limits.
 #[deprecated(
     since = "2.4.0",
-    note = "use speed_test_with_config(...).measurements (or speed_test_with_config_and_unit) for explicit outcomes, latency, errors, and limits"
+    note = "use speed_test_with_config(client, options, RunConfig::default()).measurements for the same samples, or keep the report for explicit outcomes"
 )]
 pub fn speed_test(client: Client, options: SpeedTestCLIOptions) -> Vec<Measurement> {
     speed_test_with_config(client, options, RunConfig::default()).measurements
@@ -430,7 +430,7 @@ enum SampleOutcome {
 
 #[deprecated(
     since = "2.4.0",
-    note = "use speed_test_with_config_and_unit: this loop has no retries, deadline, cancellation, or structured errors"
+    note = "use run_tests_with_retries for built-in upload and download tests; manage the loop yourself for custom callbacks"
 )]
 #[allow(deprecated)] // print_progress is deprecated alongside this legacy loop
 pub fn run_tests(
@@ -479,10 +479,13 @@ pub fn run_tests(
     measurements
 }
 
-#[deprecated(
-    since = "2.4.0",
-    note = "use speed_test_with_config_and_unit for the same retry policy with explicit limits"
-)]
+/// Measure throughput in one direction for caller-selected payload sizes, without metadata
+/// or latency requests. Returns successful samples and per-payload attempt counts, not
+/// detailed errors. `nr_tests` is the target number of successful samples per payload.
+///
+/// Uses the default endpoint, deadline, and retry-wait budget from [`RunConfig::default`].
+/// Unless `disable_dynamic_max_payload_size` is set, a payload that takes more than
+/// five seconds to test is the last one attempted.
 pub fn run_tests_with_retries(
     client: &Client,
     test_type: TestType,
@@ -734,10 +737,8 @@ fn run_tests_with_control<S: Fn(Duration)>(
     (measurements, payload_attempt_stats)
 }
 
-#[deprecated(
-    since = "2.4.0",
-    note = "use speed_test_with_config_and_unit with upload_only set"
-)]
+/// Measure one upload of exactly `payload_size_bytes` bytes without retries.
+/// Returns throughput in Mbit/s, or `NaN` if the transfer fails.
 pub fn test_upload(client: &Client, payload_size_bytes: usize, output_format: OutputFormat) -> f64 {
     match test_upload_with_base_url(client, payload_size_bytes, output_format, BASE_URL) {
         SampleOutcome::Success { mbits, .. } => mbits,
@@ -745,10 +746,8 @@ pub fn test_upload(client: &Client, payload_size_bytes: usize, output_format: Ou
     }
 }
 
-#[deprecated(
-    since = "2.4.0",
-    note = "use speed_test_with_config_and_unit with download_only set"
-)]
+/// Measure one download of exactly `payload_size_bytes` bytes without retries.
+/// Returns throughput in Mbit/s, or `NaN` if the transfer fails.
 pub fn test_download(
     client: &Client,
     payload_size_bytes: usize,
