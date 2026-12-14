@@ -819,10 +819,18 @@ fn aggregate_parallel_outcomes(
     outcomes: Vec<SampleOutcome>,
 ) -> RoundOutcome {
     let mut succeeded = 0_u32;
+    let mut status_code = StatusCode::OK;
     let mut failures = Vec::new();
     for outcome in outcomes {
         match outcome {
-            SampleOutcome::Success { .. } => succeeded += 1,
+            SampleOutcome::Success {
+                status_code: code, ..
+            } => {
+                if succeeded == 0 {
+                    status_code = code;
+                }
+                succeeded += 1;
+            }
             failure => failures.push(failure),
         }
     }
@@ -832,7 +840,12 @@ fn aggregate_parallel_outcomes(
         .find(|failure| matches!(failure, SampleOutcome::Failed { .. }))
     {
         fatal.clone()
-    } else if let Some(retryable) = failures
+    } else if let Some(SampleOutcome::RetryableFailure {
+        duration,
+        status_code: code,
+        reason,
+        ..
+    }) = failures
         .iter()
         .find(|failure| matches!(failure, SampleOutcome::RetryableFailure { .. }))
     {
@@ -844,19 +857,11 @@ fn aggregate_parallel_outcomes(
                 _ => None,
             })
             .max();
-        match retryable {
-            SampleOutcome::RetryableFailure {
-                duration,
-                status_code,
-                reason,
-                ..
-            } => SampleOutcome::RetryableFailure {
-                duration: *duration,
-                status_code: *status_code,
-                retry_after,
-                reason: reason.clone(),
-            },
-            _ => unreachable!(),
+        SampleOutcome::RetryableFailure {
+            duration: *duration,
+            status_code: *code,
+            retry_after,
+            reason: reason.clone(),
         }
     } else {
         debug_assert_eq!(succeeded, parallel);
@@ -872,7 +877,7 @@ fn aggregate_parallel_outcomes(
             SampleOutcome::Success {
                 mbits,
                 duration: elapsed,
-                status_code: StatusCode::OK,
+                status_code,
             }
         }
     };
@@ -2311,6 +2316,26 @@ mod p1_regressions {
             other => panic!("expected success, got {other:?}"),
         }
         assert!(round.failures.is_empty());
+    }
+
+    #[test]
+    fn parallel_batch_keeps_first_success_status() {
+        let mut partial = success(16.0);
+        if let SampleOutcome::Success { status_code, .. } = &mut partial {
+            *status_code = StatusCode::PARTIAL_CONTENT;
+        }
+        let round = aggregate_parallel_outcomes(
+            1_000_000,
+            2,
+            Duration::from_millis(500),
+            vec![partial, success(16.0)],
+        );
+        match round.outcome {
+            SampleOutcome::Success { status_code, .. } => {
+                assert_eq!(status_code, StatusCode::PARTIAL_CONTENT);
+            }
+            other => panic!("expected success, got {other:?}"),
+        }
     }
 
     #[test]

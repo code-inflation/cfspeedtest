@@ -721,3 +721,32 @@ fn parallel_batch_failure_counts_each_stream_and_retries() {
     assert_eq!(report["errors"].as_array().unwrap().len(), 3);
     assert_eq!(report["status"], "complete");
 }
+
+#[test]
+fn parallel_batch_fatal_stream_aborts_payload() {
+    // One stream of the first batch returns 403 (non-retryable). The whole
+    // batch is discarded, the payload is abandoned after one attempt, and the
+    // failing stream is the only error recorded.
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let server = Server::new(move |path| {
+        if path.starts_with("/__down") {
+            let attempt = observed.fetch_add(1, Ordering::SeqCst);
+            if attempt == 1 {
+                return Response::new(403, "forbidden");
+            }
+        }
+        Response::normal(path)
+    });
+    let output = run_piped(&server, &["--parallel", "3"]);
+    assert_eq!(output.status.code(), Some(1));
+    let report = json(&output);
+    let stats = &report["speed_measurements"][0];
+    assert_eq!(stats["attempts"], 1);
+    assert_eq!(stats["successes"], 0);
+    assert_eq!(stats["skipped"], 1);
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["status_code"], 403);
+    assert_eq!(report["status"], "failed");
+}
