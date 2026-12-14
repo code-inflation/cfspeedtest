@@ -32,6 +32,8 @@ Options:
           Number of latency tests to run. Set to 0 to skip latency tests [default: 25]
   -m, --max-payload-size <MAX_PAYLOAD_SIZE>
           The max payload size in bytes to use [100k, 1m, 10m, 25m or 100m] [default: 25MB]
+      --parallel <PARALLEL>
+          Number of concurrent transfer streams per payload size. Values above 1 measure aggregate throughput with parallel streams instead of one request at a time [default: 1]
   -o, --output-format <OUTPUT_FORMAT>
           Set the output format [csv, json or json-pretty] > This silences all other output to stdout [default: StdOut]
   -v, --verbose
@@ -101,6 +103,18 @@ JSON includes `status`, `stop_reason` (`deadline`, `retry_budget`, `cancelled`, 
 Downloads must deliver exactly the requested number of bytes without body-read errors. Upload response-body errors also invalidate the sample, while upload timing still stops at response headers. Quartiles use the median of each half, excluding the middle observation for odd sample counts; a singleton uses that observation for every summary statistic.
 
 `--server <URL>` selects a compatible service exposing `/cdn-cgi/trace`, `/__down?bytes=...`, and `/__up`. It defaults to `https://speed.cloudflare.com` and also supports local HTTP fixtures for testing.
+
+### Parallel streams
+
+By default each sample is one request on one connection, which matches speed.cloudflare.com. A single TCP connection can be limited by congestion control and receive-window size below the capacity of a fast or high-latency link, so the measured throughput is a floor rather than a ceiling.
+
+Use `--parallel <N>` to run `N` concurrent transfers per sample. One sample is the aggregate throughput of the batch: the total bytes of the `N` streams divided by the wall clock of the batch. The batch counts as a sample only when every stream succeeds; if any stream fails, the failure is recorded (one error per failed stream) and the whole batch is retried. Latency probes remain sequential.
+
+```sh
+cfspeedtest --parallel 8 --max-duration 30
+```
+
+`--parallel` applies to download and upload measurements. It defaults to `1`, which preserves the default measurement behavior. Because each sample transfers `N` times the payload, use `-n` or `--max-duration` to bound the total data when raising it. Parallel uploads share one payload buffer in memory instead of allocating one per stream.
 
 ### Library outcomes
 

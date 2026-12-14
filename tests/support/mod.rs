@@ -3,6 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -49,14 +50,23 @@ impl Server {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let running = Arc::new(AtomicBool::new(true));
         let active = running.clone();
+        // Connections are served on their own threads so parallel streams can
+        // overlap. The handler stays serialized: fixtures use non-atomic
+        // counters and ordered response sequences.
+        let handler = Arc::new(Mutex::new(handler));
         let handle = thread::spawn(move || {
             while active.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        if let Some(path) = read_request(&mut stream) {
-                            let response = handler(&path);
+                        let handler = handler.clone();
+                        let active = active.clone();
+                        thread::spawn(move || {
+                            let Some(path) = read_request(&mut stream) else {
+                                return;
+                            };
+                            let response = handler.lock().unwrap()(&path);
                             if response.disconnect {
-                                continue;
+                                return;
                             }
                             let mut head = format!(
                                 "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -68,7 +78,7 @@ impl Server {
                             }
                             head.push_str("\r\n");
                             if stream.write_all(head.as_bytes()).is_err() {
-                                continue;
+                                return;
                             }
                             let start = Instant::now();
                             while start.elapsed() < response.delay && active.load(Ordering::SeqCst)
@@ -76,7 +86,7 @@ impl Server {
                                 thread::sleep(Duration::from_millis(5));
                             }
                             let _ = stream.write_all(&response.body);
-                        }
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2))

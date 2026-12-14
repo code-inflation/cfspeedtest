@@ -13,6 +13,7 @@ fn main() {
         upload_only: false,
         download_only: false,
         nr_tests: 5,
+        parallel: 1,
         nr_latency_tests: 20,
         max_payload_size: PayloadSize::M10,
         disable_dynamic_max_payload_size: false,
