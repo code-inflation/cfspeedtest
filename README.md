@@ -110,15 +110,7 @@ Downloads must deliver exactly the requested number of bytes without body-read e
 
 For throughput only, `test_upload` and `test_download` each attempt one transfer of the requested size and return NaN on failure. `run_tests_with_retries` tests one direction over caller-selected payload sizes and returns samples and attempt counts, without fetching metadata or measuring latency.
 
-Starting in 2.4.0, these functions are deprecated, with removal planned for 3.0:
-
-| Deprecated | Migration |
-| --- | --- |
-| `speed_test` | Call `speed_test_with_config` with `RunConfig::default()` and read `.measurements` for the same samples. |
-| `run_latency_test` | Use `run_latency_report`. The average is `None` when no probes succeed. |
-| `test_latency` | Use `try_test_latency` to get the latency or an error. |
-| `run_tests` | Use `run_tests_with_retries` for built-in transfers. For custom callbacks, manage the loop yourself. |
-| `progress::print_progress` | Use `OutputFormat::StdOut` with `speed_test_with_config` for built-in terminal progress, or `indicatif` directly for a custom bar. |
+**Library API changes in 2.4.0:** `speed_test`, `run_latency_test`, `test_latency`, `run_tests`, and `progress::print_progress` are deprecated, with removal planned for 3.0. See each function’s rustdoc for migration guidance. The CLI is unchanged.
 
 ### Shell Completion
 
