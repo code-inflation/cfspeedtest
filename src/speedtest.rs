@@ -115,7 +115,7 @@ impl Display for Metadata {
 /// Use `speed_test_with_config` for explicit outcomes, latency, errors, and limits.
 #[deprecated(
     since = "2.4.0",
-    note = "use speed_test_with_config (or speed_test_with_config_and_unit) for explicit outcomes, latency, errors, and limits"
+    note = "use speed_test_with_config(...).measurements (or speed_test_with_config_and_unit) for explicit outcomes, latency, errors, and limits"
 )]
 pub fn speed_test(client: Client, options: SpeedTestCLIOptions) -> Vec<Measurement> {
     speed_test_with_config(client, options, RunConfig::default()).measurements
