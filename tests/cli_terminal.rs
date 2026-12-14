@@ -22,10 +22,25 @@ const ROWS: u16 = 30;
 const COLUMNS: u16 = 100;
 type TerminalChunks = Vec<(Instant, Vec<u8>)>;
 
+/// Whether [`capture_terminal`] compares terminal modes before and after the
+/// child exits.
+///
+/// [`ModeCheck::Verify`] is only sound when the child never became a session
+/// leader: macOS revokes the controlling terminal when the session leader
+/// exits, and a post-exit `tcgetattr` on the slave then fails with `ENOTTY`
+/// regardless of who still holds the master side. Only the dashboard changes
+/// terminal modes (raw mode for key input), so only its tests opt in.
+#[derive(Clone, Copy, PartialEq)]
+enum ModeCheck {
+    Skip,
+    Verify,
+}
+
 fn capture_terminal(
     mut command: Command,
     log_filter: Option<&str>,
     controlling_terminal: bool,
+    mode_check: ModeCheck,
     mut on_output: impl FnMut(&mut File, &[u8]) + Send + 'static,
 ) -> (ExitStatus, TerminalChunks) {
     let pty = openpty(
@@ -92,18 +107,20 @@ fn capture_terminal(
         chunks
     });
     let output = finish(child, Duration::from_secs(8));
-    let final_mode = tcgetattr(&slave).unwrap();
-    // Compare the mode flags rather than unused/padded termios fields.
-    assert_eq!(final_mode.input_flags, initial_mode.input_flags);
-    assert_eq!(final_mode.output_flags, initial_mode.output_flags);
-    assert_eq!(final_mode.control_flags, initial_mode.control_flags);
-    assert_eq!(final_mode.local_flags, initial_mode.local_flags);
+    if mode_check == ModeCheck::Verify {
+        let final_mode = tcgetattr(&slave).unwrap();
+        // Compare the mode flags rather than unused/padded termios fields.
+        assert_eq!(final_mode.input_flags, initial_mode.input_flags);
+        assert_eq!(final_mode.output_flags, initial_mode.output_flags);
+        assert_eq!(final_mode.control_flags, initial_mode.control_flags);
+        assert_eq!(final_mode.local_flags, initial_mode.local_flags);
+    }
     drop(slave);
     (output.status, reader.join().unwrap())
 }
 
 fn terminal_output(command: Command, log_filter: Option<&str>) -> TerminalChunks {
-    let (status, chunks) = capture_terminal(command, log_filter, false, |_, _| {});
+    let (status, chunks) = capture_terminal(command, log_filter, false, ModeCheck::Skip, |_, _| {});
     assert!(status.success(), "{status}: {:?}", text(&chunks));
     chunks
 }
@@ -200,6 +217,7 @@ fn ctrl_c_replaces_the_live_row_with_one_partial_result() {
         server.command(&["-o", "stdout", "-n", "3"]),
         None,
         true,
+        ModeCheck::Skip,
         send_keys_on_output(&[("HTTP 429; retrying in 10s", b"\x03")]),
     );
     let transcript = text(&chunks);
@@ -318,6 +336,7 @@ fn dashboard_can_change_views_rerun_and_restore_the_terminal() {
         dashboard_command(&server),
         None,
         false,
+        ModeCheck::Verify,
         send_keys_on_output(&[
             ("COMPLETE", b"\t"),
             ("Sample distributions", b"r"),
@@ -353,6 +372,7 @@ fn dashboard_cancels_during_backoff_and_restores_the_terminal() {
         dashboard_command(&server),
         None,
         false,
+        ModeCheck::Verify,
         send_keys_on_output(&[("Retrying in", b"\x03")]),
     );
     assert_eq!(status.code(), Some(130));
