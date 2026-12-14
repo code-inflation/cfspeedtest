@@ -192,7 +192,7 @@ def capture(command, prompt, columns, rows, max_duration):
         os.close(master)
 
 
-def verify(server, max_size, exit_code, final):
+def verify(server, max_size, exit_code, final, parallel=1):
     expected_exit = 3 if server.scenario == "partial" else 0
     downloads = {size: DEFAULT_SAMPLES for size in SIZES.values() if size <= max_size}
     uploads = downloads.copy()
@@ -201,6 +201,13 @@ def verify(server, max_size, exit_code, final):
         downloads[SIZES["100k"]] = 3
     elif server.scenario == "retry":
         downloads[SIZES["100k"]] += 1
+    # Each sample is a batch of `parallel` requests, so the fixture sees
+    # parallel times as many requests for every payload size.
+    downloads = {
+        size: count if size == 0 else count * parallel
+        for size, count in downloads.items()
+    }
+    uploads = {size: count * parallel for size, count in uploads.items()}
     if (exit_code, server.downloads, server.uploads) != (
         expected_exit,
         downloads,
@@ -307,6 +314,12 @@ def main():
     parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="10m")
     parser.add_argument("--bytes", action="store_true", help="Show throughput in MB/s")
     parser.add_argument(
+        "--parallel",
+        type=int,
+        default=1,
+        help="Concurrent transfer streams per sample (default: %(default)s)",
+    )
+    parser.add_argument(
         "--max-duration",
         type=int,
         default=DEFAULT_MAX_DURATION,
@@ -336,6 +349,8 @@ def main():
         parser.error("Use a positive --max-duration")
     if args.down_mbit <= 0 or args.up_mbit <= 0:
         parser.error("Use positive --down-mbit and --up-mbit rates")
+    if not 1 <= args.parallel <= 64:
+        parser.error("Use --parallel between 1 and 64")
     # Each sample also pays request setup on top of the transfer time, which
     # matters for the small payloads where the paced transfer is quick.
     setup = 0.02 * 2 * DEFAULT_SAMPLES
@@ -372,8 +387,13 @@ def main():
             if args.bytes:
                 flags.insert(0, "--bytes")
                 unit_flag = " --bytes"
+            parallel_flag = ""
+            if args.parallel > 1:
+                flags.insert(0, str(args.parallel))
+                flags.insert(0, "--parallel")
+                parallel_flag = f" --parallel {args.parallel}"
             prompt = (
-                f"$ cfspeedtest{unit_flag} --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
+                f"$ cfspeedtest{unit_flag}{parallel_flag} --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
                 f"    --disable-dynamic-max-payload-size --server {url}\r\n"
             )
             code, frames = capture(
@@ -385,7 +405,13 @@ def main():
             )
             if not frames:
                 raise RuntimeError("The CLI produced no output")
-            verify(server, SIZES[args.max_payload_size], code, frames[-1][1])
+            verify(
+                server,
+                SIZES[args.max_payload_size],
+                code,
+                frames[-1][1],
+                args.parallel,
+            )
         finally:
             server.shutdown()
             thread.join()
