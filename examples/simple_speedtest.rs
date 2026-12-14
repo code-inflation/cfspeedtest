@@ -1,4 +1,5 @@
-use cfspeedtest::speedtest::speed_test;
+use cfspeedtest::run::RunConfig;
+use cfspeedtest::speedtest::speed_test_with_config;
 use cfspeedtest::speedtest::PayloadSize;
 use cfspeedtest::OutputFormat;
 use cfspeedtest::SpeedTestCLIOptions;
@@ -19,8 +20,16 @@ fn main() {
         completion: None,
     };
 
-    let measurements = speed_test(reqwest::blocking::Client::new(), options);
-    measurements
+    // speed_test_with_config returns the full report: metadata, latency,
+    // throughput samples, errors, and a run status. RunConfig supplies the
+    // endpoint, time budgets, and a shared cancellation flag.
+    let report = speed_test_with_config(
+        reqwest::blocking::Client::new(),
+        options,
+        RunConfig::default(),
+    );
+    report
+        .measurements
         .iter()
         .for_each(|measurement| println!("{measurement}"));
 }

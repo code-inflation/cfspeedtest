@@ -3,6 +3,10 @@ use console::{is_dumb, measure_text_width, Term};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle, TermLike};
 use std::{borrow::Cow, fmt, io};
 
+#[deprecated(
+    since = "2.4.0",
+    note = "legacy ASCII bar; use the Progress live bar or TransferTable instead"
+)]
 pub fn print_progress(name: &str, curr: u32, max: u32) {
     const BAR_LEN: u32 = 30;
     let progress_line = ((curr as f32 / max as f32) * BAR_LEN as f32) as u32;

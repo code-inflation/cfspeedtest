@@ -106,7 +106,7 @@ Downloads must deliver exactly the requested number of bytes without body-read e
 
 `speed_test_with_config(client, options, RunConfig)` returns a `SpeedTestReport` with metadata, latency, throughput samples, attempt counts, errors, and an exit-code policy. Set `options.output_format = OutputFormat::None` to consume it without printing. `RunConfig` supplies the endpoint, time budgets, and a shared cancellation flag; library calls never install signal handlers or exit the host process.
 
-`run_latency_report` and `try_test_latency` provide explicit latency outcomes. The existing `speed_test` and tuple/floating-point functions remain available. Missing latency from `test_latency` or `run_latency_test` now uses NaN instead of the misleading zero fallback. `fetch_metadata` returns `MeasurementError` so it can report invalid metadata as well as HTTP/transport errors.
+`run_latency_report` and `try_test_latency` provide explicit latency outcomes. The older `speed_test`, `run_latency_test`, `test_latency`, `test_upload`, `test_download`, `run_tests`, and `run_tests_with_retries` functions are deprecated since 2.4.0 and are scheduled for removal in 3.0; `speed_test_with_config_and_unit` applies the same retry policy with explicit deadlines, cancellation, and structured errors. Missing latency from `test_latency` or `run_latency_test` uses NaN instead of the misleading zero fallback. `fetch_metadata` returns `MeasurementError` so it can report invalid metadata as well as HTTP/transport errors.
 
 ### Shell Completion
 
