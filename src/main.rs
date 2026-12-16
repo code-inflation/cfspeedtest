@@ -2,7 +2,7 @@ mod diagnostics;
 
 use cfspeedtest::measurements::ThroughputUnit;
 use cfspeedtest::run::RunConfig;
-use cfspeedtest::speedtest::speed_test_with_config_and_unit;
+use cfspeedtest::speedtest::{speed_test_with_transfer_streams, TransferStreams};
 use cfspeedtest::stdout;
 use cfspeedtest::{OutputFormat, SpeedTestCLIOptions};
 use clap::error::ErrorKind;
@@ -20,6 +20,10 @@ use std::time::Duration;
 struct CliOptions {
     #[command(flatten)]
     options: SpeedTestCLIOptions,
+    /// Number of concurrent transfers per throughput sample (1 to 64).
+    /// Each stream transfers the full payload
+    #[arg(long, default_value = "1", value_parser = parse_transfer_streams)]
+    parallel: TransferStreams,
     /// Show human-readable throughput in MB/s instead of Mbit/s
     #[arg(long)]
     bytes: bool,
@@ -32,6 +36,14 @@ struct CliOptions {
     /// Maximum cumulative retry wait in seconds
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(0..=86400))]
     max_retry_wait: u64,
+}
+
+fn parse_transfer_streams(input: &str) -> Result<TransferStreams, String> {
+    input
+        .parse::<u32>()
+        .ok()
+        .and_then(TransferStreams::new)
+        .ok_or_else(|| format!("expected an integer between 1 and {}", TransferStreams::MAX))
 }
 
 // clap_complete's generators assume writes succeed, so render into a buffer
@@ -132,7 +144,9 @@ fn main() -> ExitCode {
     if human_output {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
     }
-    let report = speed_test_with_config_and_unit(client, options, config, throughput_unit);
+    let report =
+        speed_test_with_transfer_streams(client, options, config, throughput_unit, cli.parallel)
+            .report;
     if human_output {
         // Diagnostics are best-effort and do not change the run's exit status.
         let _ = diagnostics::write_human(&report, io::stderr().lock());

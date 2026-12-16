@@ -44,11 +44,15 @@ BLOCK = b"0" * (64 * 1024)
 
 
 class Fixture(ThreadingHTTPServer):
-    def __init__(self, scenario, down_mbit, up_mbit):
+    request_queue_size = 64
+
+    def __init__(self, scenario, down_mbit, up_mbit, parallel):
         super().__init__(("127.0.0.1", 0), Handler)
         self.scenario = scenario
         self.down_mbit = down_mbit
         self.up_mbit = up_mbit
+        self.parallel = parallel
+        self.count_lock = threading.Lock()
         self.downloads = Counter()
         self.uploads = Counter()
 
@@ -85,13 +89,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         size = int(parse_qs(url.query)["bytes"][0])
-        self.server.downloads[size] += 1
-        attempt = self.server.downloads[size]
+        with self.server.count_lock:
+            self.server.downloads[size] += 1
+            attempt = self.server.downloads[size]
         if size == 0:
             time.sleep(0.062)
             self.respond(0, headers=[("Server-Timing", 'cfL4;desc="?rtt=18000"')])
             return
-        if size == SIZES["100k"] and attempt == 3:
+        # Latency probes request zero bytes and do not count. Inject the 100k
+        # fault once two valid batches have completed.
+        if size == SIZES["100k"] and attempt == 2 * self.server.parallel + 1:
             if self.server.scenario == "retry":
                 self.respond(0, status=429, headers=[("Retry-After", "2")])
                 return
@@ -123,7 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         size = int(self.headers["Content-Length"])
-        self.server.uploads[size] += 1
+        with self.server.count_lock:
+            self.server.uploads[size] += 1
         remaining = size
         while remaining:
             chunk = self.rfile.read(min(remaining, len(BLOCK)))
@@ -194,13 +202,18 @@ def capture(command, prompt, columns, rows, max_duration):
 
 def verify(server, max_size, exit_code, final):
     expected_exit = 3 if server.scenario == "partial" else 0
-    downloads = {size: DEFAULT_SAMPLES for size in SIZES.values() if size <= max_size}
+    downloads = {
+        size: DEFAULT_SAMPLES * server.parallel
+        for size in SIZES.values()
+        if size <= max_size
+    }
     uploads = downloads.copy()
     downloads[0] = DEFAULT_LATENCY
+    # Only the third 100 KB download batch contains an injected fault.
     if server.scenario == "partial":
-        downloads[SIZES["100k"]] = 3
+        downloads[SIZES["100k"]] = 3 * server.parallel
     elif server.scenario == "retry":
-        downloads[SIZES["100k"]] += 1
+        downloads[SIZES["100k"]] += server.parallel
     if (exit_code, server.downloads, server.uploads) != (
         expected_exit,
         downloads,
@@ -307,6 +320,12 @@ def main():
     parser.add_argument("--max-payload-size", choices=tuple(SIZES), default="10m")
     parser.add_argument("--bytes", action="store_true", help="Show throughput in MB/s")
     parser.add_argument(
+        "--parallel",
+        type=int,
+        default=1,
+        help="Concurrent transfer streams per sample (default: %(default)s)",
+    )
+    parser.add_argument(
         "--max-duration",
         type=int,
         default=DEFAULT_MAX_DURATION,
@@ -336,6 +355,8 @@ def main():
         parser.error("Use a positive --max-duration")
     if args.down_mbit <= 0 or args.up_mbit <= 0:
         parser.error("Use positive --down-mbit and --up-mbit rates")
+    if not 1 <= args.parallel <= 64:
+        parser.error("Use --parallel between 1 and 64")
     # Each sample also pays request setup on top of the transfer time, which
     # matters for the small payloads where the paced transfer is quick.
     setup = 0.02 * 2 * DEFAULT_SAMPLES
@@ -354,7 +375,7 @@ def main():
         )
 
     font = load_font(args.font)
-    with Fixture(args.scenario, args.down_mbit, args.up_mbit) as server:
+    with Fixture(args.scenario, args.down_mbit, args.up_mbit, args.parallel) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -372,8 +393,12 @@ def main():
             if args.bytes:
                 flags.insert(0, "--bytes")
                 unit_flag = " --bytes"
+            parallel_flag = ""
+            if args.parallel > 1:
+                flags[:0] = ["--parallel", str(args.parallel)]
+                parallel_flag = f" --parallel {args.parallel}"
             prompt = (
-                f"$ cfspeedtest{unit_flag} --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
+                f"$ cfspeedtest{unit_flag}{parallel_flag} --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
                 f"    --disable-dynamic-max-payload-size --server {url}\r\n"
             )
             code, frames = capture(
