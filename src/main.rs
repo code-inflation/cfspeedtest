@@ -1,3 +1,4 @@
+mod dashboard;
 mod diagnostics;
 
 use cfspeedtest::measurements::ThroughputUnit;
@@ -9,7 +10,7 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use std::error::Error;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -32,6 +33,9 @@ struct CliOptions {
     /// Maximum cumulative retry wait in seconds
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(0..=86400))]
     max_retry_wait: u64,
+    /// Open the experimental full-screen speed test dashboard
+    #[arg(long, conflicts_with_all = ["output_format", "verbose", "completion", "bytes"])]
+    tui: bool,
 }
 
 // clap_complete's generators assume writes succeed, so render into a buffer
@@ -101,6 +105,23 @@ fn main() -> ExitCode {
         return command_exit_code(0);
     }
 
+    if cli.tui {
+        let unsupported = if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            Some("--tui requires terminal input and output")
+        } else if std::env::var("TERM").as_deref() == Ok("dumb") {
+            Some("--tui requires a terminal that supports full-screen output")
+        } else if log::max_level() != log::LevelFilter::Off {
+            Some("unset RUST_LOG to use --tui without diagnostic output")
+        } else {
+            None
+        };
+        if let Some(message) = unsupported {
+            CliOptions::command()
+                .error(ErrorKind::ValueValidation, message)
+                .exit();
+        }
+    }
+
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .cookie_store(true)
@@ -128,6 +149,20 @@ fn main() -> ExitCode {
     }) {
         eprintln!("Failed to install cancellation handler: {error}");
         return ExitCode::FAILURE;
+    }
+    if cli.tui {
+        return match dashboard::run(
+            client,
+            options,
+            config,
+            cli.server.host_str().unwrap_or("Unknown host"),
+        ) {
+            Ok(exit) => ExitCode::from(exit),
+            Err(error) => {
+                eprintln!("Dashboard error: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if human_output {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));

@@ -619,3 +619,21 @@ fn run_with_closed_stdout(command: &mut Command) -> Output {
         .unwrap();
     support::finish(child, Duration::from_secs(4))
 }
+
+#[test]
+fn dashboard_rejects_redirected_output_and_conflicting_output_options() {
+    for (args, expected) in [
+        (&["--tui"][..], "requires terminal input and output"),
+        (&["--tui", "-o", "json"][..], "cannot be used with"),
+        (&["--tui", "--bytes"][..], "cannot be used with"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cfspeedtest"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr:?}");
+    }
+}
