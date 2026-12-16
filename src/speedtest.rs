@@ -3,7 +3,7 @@ use crate::measurements::log_measurements;
 use crate::measurements::Measurement;
 use crate::measurements::PayloadAttemptStats;
 use crate::measurements::{transfer_columns, ThroughputUnit, TransferTable};
-use crate::progress::{print_progress, Progress};
+use crate::progress::Progress;
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
     RunStatus, SpeedTestReport,
@@ -113,6 +113,10 @@ impl Display for Metadata {
 
 /// Compatibility wrapper. Returns successful throughput samples and never exits the process.
 /// Use `speed_test_with_config` for explicit outcomes, latency, errors, and limits.
+#[deprecated(
+    since = "2.4.0",
+    note = "use speed_test_with_config(client, options, RunConfig::default()).measurements for the same samples, or keep the report for explicit outcomes"
+)]
 pub fn speed_test(client: Client, options: SpeedTestCLIOptions) -> Vec<Measurement> {
     speed_test_with_config(client, options, RunConfig::default()).measurements
 }
@@ -231,6 +235,10 @@ pub fn speed_test_with_config_and_unit(
 
 /// Compatibility wrapper. The average is NaN when there are no valid samples.
 /// Use `run_latency_report` to distinguish disabled, partial, and failed measurements.
+#[deprecated(
+    since = "2.4.0",
+    note = "use run_latency_report to distinguish disabled, partial, and failed measurements"
+)]
 pub fn run_latency_test(
     client: &Client,
     nr_latency_tests: u32,
@@ -392,6 +400,10 @@ fn test_latency_request(
 }
 
 /// Compatibility wrapper. Returns NaN on failure; prefer `try_test_latency`.
+#[deprecated(
+    since = "2.4.0",
+    note = "use try_test_latency to retain the cause of a failed measurement"
+)]
 pub fn test_latency(client: &Client) -> f64 {
     try_test_latency(client).unwrap_or(f64::NAN)
 }
@@ -416,6 +428,11 @@ enum SampleOutcome {
     },
 }
 
+#[deprecated(
+    since = "2.4.0",
+    note = "use run_tests_with_retries for built-in upload and download tests; manage the loop yourself for custom callbacks"
+)]
+#[allow(deprecated)] // print_progress is deprecated alongside this legacy loop
 pub fn run_tests(
     client: &Client,
     test_fn: fn(&Client, usize, OutputFormat) -> f64,
@@ -431,7 +448,7 @@ pub fn run_tests(
         let start = Instant::now();
         for i in 0..nr_tests {
             if output_format == OutputFormat::StdOut {
-                print_progress(
+                crate::progress::print_progress(
                     &format!("{:?} {:<5}", test_type, format_bytes(payload_size)),
                     i,
                     nr_tests,
@@ -447,7 +464,7 @@ pub fn run_tests(
             }
         }
         if output_format == OutputFormat::StdOut {
-            print_progress(
+            crate::progress::print_progress(
                 &format!("{:?} {:<5}", test_type, format_bytes(payload_size)),
                 nr_tests,
                 nr_tests,
@@ -462,6 +479,13 @@ pub fn run_tests(
     measurements
 }
 
+/// Measure throughput in one direction for caller-selected payload sizes, without metadata
+/// or latency requests. Returns successful samples and per-payload attempt counts, not
+/// detailed errors. `nr_tests` is the target number of successful samples per payload.
+///
+/// Uses the default endpoint, deadline, and retry-wait budget from [`RunConfig::default`].
+/// Unless `disable_dynamic_max_payload_size` is set, a payload that takes more than
+/// five seconds to test is the last one attempted.
 pub fn run_tests_with_retries(
     client: &Client,
     test_type: TestType,
@@ -713,6 +737,8 @@ fn run_tests_with_control<S: Fn(Duration)>(
     (measurements, payload_attempt_stats)
 }
 
+/// Measure one upload of exactly `payload_size_bytes` bytes without retries.
+/// Returns throughput in Mbit/s, or `NaN` if the transfer fails.
 pub fn test_upload(client: &Client, payload_size_bytes: usize, output_format: OutputFormat) -> f64 {
     match test_upload_with_base_url(client, payload_size_bytes, output_format, BASE_URL) {
         SampleOutcome::Success { mbits, .. } => mbits,
@@ -720,6 +746,8 @@ pub fn test_upload(client: &Client, payload_size_bytes: usize, output_format: Ou
     }
 }
 
+/// Measure one download of exactly `payload_size_bytes` bytes without retries.
+/// Returns throughput in Mbit/s, or `NaN` if the transfer fails.
 pub fn test_download(
     client: &Client,
     payload_size_bytes: usize,
@@ -1988,6 +2016,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_test_latency_no_panic_on_request_failure() {
         // Proxy pointed at a port with nothing listening - instant connection refused.
         let client = reqwest::blocking::Client::builder()
@@ -2000,6 +2029,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_run_latency_test_all_failures_returns_nan_avg() {
         // Every request fails immediately - failed samples are skipped
         let client = reqwest::blocking::Client::builder()
