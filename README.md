@@ -124,7 +124,11 @@ For Rust callers, `SpeedTestCLIOptions` and the existing entry points remain seq
 
 `speed_test_with_config(client, options, RunConfig)` returns a `SpeedTestReport` with metadata, latency, throughput samples, attempt counts, errors, and an exit-code policy. Set `options.output_format = OutputFormat::None` to consume it without printing. `RunConfig` supplies the endpoint, time budgets, and a shared cancellation flag; library calls never install signal handlers or exit the host process.
 
-`run_latency_report` and `try_test_latency` provide explicit latency outcomes. The existing `speed_test` and tuple/floating-point functions remain available. Missing latency from `test_latency` or `run_latency_test` now uses NaN instead of the misleading zero fallback. `fetch_metadata` returns `MeasurementError` so it can report invalid metadata as well as HTTP/transport errors.
+`run_latency_report` and `try_test_latency` provide explicit latency outcomes. `fetch_metadata` returns `MeasurementError` for invalid metadata as well as HTTP/transport errors.
+
+For throughput only, `test_upload` and `test_download` each attempt one transfer of the requested size and return NaN on failure. `run_tests_with_retries` tests one direction over caller-selected payload sizes and returns samples and attempt counts, without fetching metadata or measuring latency.
+
+**Library API changes in 2.4.0:** `speed_test`, `run_latency_test`, `test_latency`, `run_tests`, and `progress::print_progress` are deprecated, with removal planned for 3.0. See each function’s rustdoc for migration guidance. The CLI is unchanged.
 
 ### Shell Completion
 
