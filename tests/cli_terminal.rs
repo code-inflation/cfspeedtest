@@ -234,6 +234,22 @@ fn ctrl_c_replaces_the_live_row_with_one_partial_result() {
 }
 
 #[test]
+fn parallel_stream_count_is_shown_once_in_the_table_heading() {
+    let server = Server::new(Response::normal);
+    let command = server.command(&["-o", "stdout", "--parallel", "4"]);
+    let transcript = text(&terminal_output(command, None));
+    assert!(
+        transcript.contains("Speed test results (Mbit/s, 4 parallel streams)"),
+        "{transcript:?}"
+    );
+    assert_eq!(transcript.matches("parallel streams").count(), 1);
+    assert!(
+        transcript.contains("Download   100 KB  |"),
+        "{transcript:?}"
+    );
+}
+
+#[test]
 fn shows_bytes_in_live_status_and_results_table() {
     let server = Server::new(|path| {
         let mut response = Response::normal(path);

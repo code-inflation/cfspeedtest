@@ -145,7 +145,8 @@ fn main() -> ExitCode {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
     }
     let report =
-        speed_test_with_transfer_streams(client, options, config, throughput_unit, cli.parallel);
+        speed_test_with_transfer_streams(client, options, config, throughput_unit, cli.parallel)
+            .report;
     if human_output {
         // Diagnostics are best-effort and do not change the run's exit status.
         let _ = diagnostics::write_human(&report, io::stderr().lock());

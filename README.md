@@ -98,7 +98,7 @@ Ctrl-C stops new measurements and interrupts retry waits. An in-flight blocking 
 
 Metadata is optional: an unavailable or invalid trace response is reported as an error, but does not by itself make a successful measurement run fail. Failed samples that are replaced by successful retries remain in the error history without making a completed run partial. Operational diagnostics go to stderr in every CLI output mode. In human-readable mode, recorded errors are grouped by stage and payload under the run outcome. A run without recorded errors does not print that heading. A closed stdout, as in `cfspeedtest | head`, is not treated as an error; any other stdout write failure is reported once on stderr.
 
-JSON includes `status`, `stop_reason` (`deadline`, `retry_budget`, `cancelled`, or null), and structured `errors` with stage, payload size, HTTP status when available, and reason. Missing metadata is null. `latency_measurement` is always present and includes `status`, `attempts`, `successes`, `target_samples`, and `errors`. Its summary values are null when no valid samples exist; human output uses N/A. `--nr-latency-tests 0` explicitly disables latency testing. CSV retains its throughput-only columns; use the exit code and stderr to detect failures, or JSON for the full outcome.
+JSON includes `status`, `stop_reason` (`deadline`, `retry_budget`, `cancelled`, or null), and structured `errors` with stage, payload size, HTTP status when available, and reason. Missing metadata is null. `latency_measurement` is always present and includes `status`, `attempts`, `successes`, `target_samples`, and `errors`. Its summary values are null when no valid samples exist; human output uses N/A. `--nr-latency-tests 0` explicitly disables latency testing. CSV contains only throughput results; use the exit code and stderr to detect failures, or JSON for the full outcome.
 
 Downloads must deliver exactly the requested number of bytes without body-read errors. Upload response-body errors also invalidate the sample, while upload timing still stops at response headers. Quartiles use the median of each half, excluding the middle observation for odd sample counts; a singleton uses that observation for every summary statistic.
 
@@ -114,11 +114,13 @@ cfspeedtest --parallel 8 -n 3 --max-payload-size 1m
 
 **The payload size is per stream.** With eight streams, each 1 MB sample transfers 8 MB. The example above runs three samples at both 100 KB and 1 MB in both directions, for 52.8 MB of payload before retries. Use `-n` and `--max-payload-size` to limit data use. `--max-duration` limits time, not bytes. Parallel uploads share one payload buffer in memory.
 
+With more than one stream, the results heading shows the count, for example `Speed test results (Mbit/s, 4 parallel streams)`. The redirected summary also shows the count. JSON and JSON-pretty include a top-level `parallel` field, and CSV adds `parallel` as its last column. These values are `1` for a sequential run. `payload_size` is still the number of bytes per stream.
+
 Throughput is the total payload bytes divided by the elapsed time from the synchronized start to the last transfer finishing. Download timing includes the full body. Upload timing ends at response headers, but the response body must still be read successfully.
 
 A batch counts as one sample only if every stream succeeds. Attempts and skipped counts are per batch, while the error history records each failed stream. Retryable failures repeat the whole batch. A non-retryable failure on any stream ends testing for that payload.
 
-For Rust callers, `SpeedTestCLIOptions` and the existing entry points remain sequential. Use `speed_test_with_transfer_streams(client, options, config, throughput_unit, TransferStreams::new(n).expect("1 to 64 streams"))` to select a stream count.
+For Rust callers, `SpeedTestCLIOptions` and the existing entry points remain sequential. Use `speed_test_with_transfer_streams(client, options, config, throughput_unit, TransferStreams::new(n).expect("1 to 64 streams"))` to select a stream count. The returned `TransferReport` contains the configured count in `parallel` and the usual `SpeedTestReport` in `report`.
 
 ### Library outcomes
 

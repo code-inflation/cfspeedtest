@@ -130,6 +130,14 @@ impl LatencyReport {
     }
 }
 
+/// Result of a run with a configurable number of throughput streams.
+/// The underlying report is the same type returned by the sequential API.
+pub struct TransferReport {
+    /// Configured transfers per sample, even if the run stopped before any transfers.
+    pub parallel: u32,
+    pub report: SpeedTestReport,
+}
+
 pub struct SpeedTestReport {
     pub status: RunStatus,
     pub stop_reason: Option<StopReason>,

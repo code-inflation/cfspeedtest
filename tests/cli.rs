@@ -97,7 +97,7 @@ fn redirected_human_output_has_no_progress() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("Avg GET request latency"), "{stdout}");
-    assert!(stdout.contains("Summary Statistics"), "{stdout}");
+    assert!(stdout.contains("Summary Statistics\n"), "{stdout}");
     assert!(stdout.contains("min/max/avg in Mbit/s"), "{stdout}");
     assert!(!stdout.contains("Speed test results (Mbit/s)"), "{stdout}");
     assert_eq!(
@@ -632,6 +632,45 @@ fn run_with_closed_stdout(command: &mut Command) -> Output {
 }
 
 #[test]
+fn results_identify_stream_count_without_changing_per_stream_payloads() {
+    let server = Server::new(Response::normal);
+    for (args, parallel) in [(&[][..], 1), (&["--parallel", "3"][..], 3)] {
+        for format in ["json", "json-pretty", "csv", "stdout"] {
+            let output = run_piped(&server, &[args, &["-o", format]].concat());
+            assert!(output.status.success(), "{output:?}");
+            match format {
+                "csv" => {
+                    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+                    assert_eq!(
+                        reader.headers().unwrap().iter().next_back(),
+                        Some("parallel")
+                    );
+                    let row = reader.records().next().unwrap().unwrap();
+                    assert_eq!(&row[1], "100000");
+                    assert_eq!(row.iter().next_back().unwrap(), parallel.to_string());
+                }
+                "stdout" => {
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    let heading = if parallel == 1 {
+                        "Summary Statistics"
+                    } else {
+                        "Summary Statistics (3 parallel streams)"
+                    };
+                    assert!(text.lines().any(|line| line == heading), "{text}");
+                }
+                _ => {
+                    let report = json(&output);
+                    assert_eq!(report["parallel"], parallel);
+                    let row = &report["speed_measurements"][0];
+                    assert_eq!(row["payload_size"], 100_000);
+                    assert!(row.get("parallel").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn parallel_rejects_zero_and_out_of_range_values() {
     for value in ["0", "65", "abc"] {
         let output = Command::new(env!("CARGO_BIN_EXE_cfspeedtest"))
@@ -817,4 +856,5 @@ fn parallel_batch_fatal_stream_aborts_payload() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0]["status_code"], 403);
     assert_eq!(report["status"], "failed");
+    assert_eq!(report["parallel"], 3);
 }

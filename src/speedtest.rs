@@ -8,7 +8,7 @@ use crate::measurements::{transfer_columns, ThroughputUnit, TransferTable};
 use crate::progress::Progress;
 use crate::run::{
     interruptible_sleep, LatencyReport, LatencyStatus, MeasurementError, RunConfig, RunControl,
-    RunStatus, SpeedTestReport,
+    RunStatus, SpeedTestReport, TransferReport,
 };
 use crate::stdout;
 use crate::OutputFormat;
@@ -169,6 +169,7 @@ pub fn speed_test_with_config_and_unit(
         throughput_unit,
         TransferStreams::default(),
     )
+    .report
 }
 
 /// Like [`speed_test_with_config_and_unit`], but with a configurable number of
@@ -180,7 +181,7 @@ pub fn speed_test_with_transfer_streams(
     config: RunConfig,
     throughput_unit: ThroughputUnit,
     streams: TransferStreams,
-) -> SpeedTestReport {
+) -> TransferReport {
     let mut control = RunControl::new(config);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
     let metadata = if let Some(timeout) = control.request_timeout() {
@@ -210,7 +211,8 @@ pub fn speed_test_with_transfer_streams(
     let interactive = Progress::allows_live_output(options.output_format)
         && io::stdout().is_terminal()
         && io::stderr().is_terminal();
-    let mut table = interactive.then(|| TransferTable::new(options.verbose, throughput_unit));
+    let mut table =
+        interactive.then(|| TransferTable::new(options.verbose, throughput_unit, streams.0));
     let mut measurements = Vec::new();
     let mut payload_attempt_stats = Vec::new();
     let cancelled = control.config.cancelled.clone();
@@ -290,16 +292,20 @@ pub fn speed_test_with_transfer_streams(
         payload_attempt_stats,
         errors: control.errors,
     };
+    let result = TransferReport {
+        parallel: streams.0,
+        report,
+    };
     if table.is_none() {
         log_measurements(
-            &report,
+            &result,
             payload_sizes,
             options.verbose,
             options.output_format,
             throughput_unit,
         );
     }
-    report
+    result
 }
 
 /// Compatibility wrapper. The average is NaN when there are no valid samples.
@@ -2345,6 +2351,25 @@ mod p1_regressions {
             status_code: StatusCode::OK,
             finished_at,
         }
+    }
+
+    #[test]
+    fn transfer_report_keeps_configured_count_even_if_cancelled_before_start() {
+        use clap::Parser;
+        let mut options = SpeedTestCLIOptions::parse_from(["cfspeedtest"]);
+        options.output_format = OutputFormat::None;
+        let config = RunConfig::default();
+        config.cancelled.store(true, Ordering::SeqCst);
+        let result = speed_test_with_transfer_streams(
+            Client::new(),
+            options,
+            config,
+            ThroughputUnit::default(),
+            TransferStreams::new(4).unwrap(),
+        );
+        assert_eq!(result.parallel, 4);
+        assert_eq!(result.report.exit_code(), 130);
+        assert!(result.report.measurements.is_empty());
     }
 
     #[test]

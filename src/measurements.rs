@@ -1,5 +1,5 @@
 use crate::boxplot;
-use crate::run::SpeedTestReport;
+use crate::run::TransferReport;
 use crate::speedtest::Metadata;
 use crate::speedtest::TestType;
 use crate::stdout;
@@ -55,6 +55,9 @@ struct StatMeasurement {
     successes: u32,
     skipped: u32,
     target_successes: u32,
+    // CSV rows stand alone. JSON carries this once at the top level instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -143,14 +146,16 @@ pub(crate) mod transfer_columns {
 pub(crate) struct TransferTable {
     verbose: bool,
     unit: ThroughputUnit,
+    parallel: u32,
     started: bool,
 }
 
 impl TransferTable {
-    pub(crate) fn new(verbose: bool, unit: ThroughputUnit) -> Self {
+    pub(crate) fn new(verbose: bool, unit: ThroughputUnit, parallel: u32) -> Self {
         Self {
             verbose,
             unit,
+            parallel,
             started: false,
         }
     }
@@ -171,10 +176,14 @@ impl TransferTable {
             .chars()
             .map(|c| if c == '|' { '+' } else { '-' })
             .collect();
-        format!(
-            "Speed test results ({})\n\n{header}\n{rule}\n",
-            self.unit.label()
-        )
+        let unit = self.unit.label();
+        let parallel = self.parallel;
+        let title = if parallel > 1 {
+            format!("Speed test results ({unit}, {parallel} parallel streams)")
+        } else {
+            format!("Speed test results ({unit})")
+        };
+        format!("{title}\n\n{header}\n{rule}\n")
     }
 
     pub(crate) fn print_row(&self, attempts: &PayloadAttemptStats, samples: &[Measurement]) {
@@ -219,16 +228,24 @@ fn format_table_rate(rate: f64) -> String {
 }
 
 pub(crate) fn log_measurements(
-    report: &SpeedTestReport,
+    result: &TransferReport,
     payload_sizes: Vec<usize>,
     verbose: bool,
     output_format: OutputFormat,
     throughput_unit: ThroughputUnit,
 ) {
+    let report = &result.report;
     let measurements = &report.measurements;
     let payload_attempt_stats = &report.payload_attempt_stats;
     if output_format == OutputFormat::StdOut {
-        stdout::print_line(format_args!("\nSummary Statistics"));
+        if result.parallel > 1 {
+            stdout::print_line(format_args!(
+                "\nSummary Statistics ({} parallel streams)",
+                result.parallel
+            ));
+        } else {
+            stdout::print_line(format_args!("\nSummary Statistics"));
+        }
         let label = throughput_unit.label();
         let counts = if verbose {
             " | attempts/success/skipped"
@@ -262,7 +279,8 @@ pub(crate) fn log_measurements(
     match output_format {
         OutputFormat::Csv => stdout::write(|stdout| {
             let mut writer = csv::Writer::from_writer(stdout);
-            for measurement in &stat_measurements {
+            for mut measurement in stat_measurements {
+                measurement.parallel = Some(result.parallel);
                 writer
                     .serialize(measurement)
                     .map_err(|error| match error.into_kind() {
@@ -274,7 +292,7 @@ pub(crate) fn log_measurements(
             writer.flush()
         }),
         OutputFormat::Json | OutputFormat::JsonPretty => {
-            let output = compose_report_json(&stat_measurements, report);
+            let output = compose_report_json(&stat_measurements, result);
             stdout::write(|stdout| {
                 if output_format == OutputFormat::JsonPretty {
                     serde_json::to_writer_pretty(&mut *stdout, &output)?;
@@ -290,9 +308,11 @@ pub(crate) fn log_measurements(
 
 fn compose_report_json(
     stat_measurements: &[StatMeasurement],
-    report: &SpeedTestReport,
+    result: &TransferReport,
 ) -> serde_json::Map<String, serde_json::Value> {
+    let report = &result.report;
     let mut output = compose_output_json(stat_measurements, None, report.metadata.as_ref());
+    output.insert("parallel".into(), result.parallel.into());
     output.insert(
         "metadata".into(),
         serde_json::to_value(&report.metadata).unwrap(),
@@ -388,6 +408,7 @@ fn log_measurements_by_test_type(
                 successes,
                 skipped,
                 target_successes,
+                parallel: None,
             });
             if output_format == OutputFormat::StdOut {
                 let [min, q1, median, q3, max, avg] = throughput_unit.display_stats(stats);
@@ -424,6 +445,7 @@ fn log_measurements_by_test_type(
                 successes,
                 skipped,
                 target_successes,
+                parallel: None,
             });
             if output_format == OutputFormat::StdOut {
                 if verbose {
@@ -517,7 +539,7 @@ mod tests {
 
     #[test]
     fn interactive_table_aligns_dividers_and_keeps_partial_and_empty_payloads() {
-        let table = TransferTable::new(false, ThroughputUnit::Megabits);
+        let table = TransferTable::new(false, ThroughputUnit::Megabits, 1);
         let partial = PayloadAttemptStats {
             test_type: TestType::Download,
             payload_size: 100_000,
@@ -561,7 +583,7 @@ mod tests {
 
     #[test]
     fn byte_display_converts_table_statistics_and_boxplot_axis() {
-        let table = TransferTable::new(true, ThroughputUnit::Megabytes);
+        let table = TransferTable::new(true, ThroughputUnit::Megabytes, 1);
         let attempts = PayloadAttemptStats {
             test_type: TestType::Download,
             payload_size: 100_000,
@@ -738,6 +760,7 @@ mod tests {
             successes: 3,
             skipped: 0,
             target_successes: 3,
+            parallel: None,
         }];
         let latency = LatencyMeasurement {
             avg_latency_ms: 10.0,
