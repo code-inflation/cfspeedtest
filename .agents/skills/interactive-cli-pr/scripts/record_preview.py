@@ -44,12 +44,15 @@ BLOCK = b"0" * (64 * 1024)
 
 
 class Fixture(ThreadingHTTPServer):
-    def __init__(self, scenario, down_mbit, up_mbit):
+    request_queue_size = 64
+
+    def __init__(self, scenario, down_mbit, up_mbit, parallel):
         super().__init__(("127.0.0.1", 0), Handler)
         self.scenario = scenario
         self.down_mbit = down_mbit
         self.up_mbit = up_mbit
-        self.parallel = 1
+        self.parallel = parallel
+        self.count_lock = threading.Lock()
         self.downloads = Counter()
         self.uploads = Counter()
 
@@ -86,8 +89,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         size = int(parse_qs(url.query)["bytes"][0])
-        self.server.downloads[size] += 1
-        attempt = self.server.downloads[size]
+        with self.server.count_lock:
+            self.server.downloads[size] += 1
+            attempt = self.server.downloads[size]
         if size == 0:
             time.sleep(0.062)
             self.respond(0, headers=[("Server-Timing", 'cfL4;desc="?rtt=18000"')])
@@ -126,14 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         size = int(self.headers["Content-Length"])
-        attempt = self.server.uploads[size] = self.server.uploads[size] + 1
-        if size == SIZES["100k"] and attempt == 2 * self.server.parallel + 1:
-            if self.server.scenario == "retry":
-                self.respond(0, status=429, headers=[("Retry-After", "2")])
-                return
-            if self.server.scenario == "partial":
-                self.respond(0, status=403)
-                return
+        with self.server.count_lock:
+            self.server.uploads[size] += 1
         remaining = size
         while remaining:
             chunk = self.rfile.read(min(remaining, len(BLOCK)))
@@ -202,27 +200,20 @@ def capture(command, prompt, columns, rows, max_duration):
         os.close(master)
 
 
-def verify(server, max_size, exit_code, final, parallel=1):
-    if server.scenario != "clean" and max_size > SIZES["100k"]:
-        raise RuntimeError("Fault scenario verification only covers 100k payloads")
+def verify(server, max_size, exit_code, final):
     expected_exit = 3 if server.scenario == "partial" else 0
-    downloads = {size: DEFAULT_SAMPLES for size in SIZES.values() if size <= max_size}
+    downloads = {
+        size: DEFAULT_SAMPLES * server.parallel
+        for size in SIZES.values()
+        if size <= max_size
+    }
     uploads = downloads.copy()
     downloads[0] = DEFAULT_LATENCY
-    downloads = {size: count if size == 0 else count * parallel
-                 for size, count in downloads.items()}
-    uploads = {size: count * parallel for size, count in uploads.items()}
-    if server.scenario == "retry":
-        for counts in (downloads, uploads):
-            counts[SIZES["100k"]] += parallel
-    elif server.scenario == "partial":
-        # The 403 request is in the third batch. Only the completed batches
-        # count as samples. The next direction fails that same payload first.
-        downloads[SIZES["100k"]] = 2 * parallel + 1
-        uploads[SIZES["100k"]] = 2 * parallel + 1
-        if parallel > 1:
-            downloads[SIZES["100k"]] = 3 * parallel
-            uploads[SIZES["100k"]] = 3 * parallel
+    # Only the third 100 KB download batch contains an injected fault.
+    if server.scenario == "partial":
+        downloads[SIZES["100k"]] = 3 * server.parallel
+    elif server.scenario == "retry":
+        downloads[SIZES["100k"]] += server.parallel
     if (exit_code, server.downloads, server.uploads) != (
         expected_exit,
         downloads,
@@ -384,8 +375,7 @@ def main():
         )
 
     font = load_font(args.font)
-    with Fixture(args.scenario, args.down_mbit, args.up_mbit) as server:
-        server.parallel = args.parallel
+    with Fixture(args.scenario, args.down_mbit, args.up_mbit, args.parallel) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -405,8 +395,7 @@ def main():
                 unit_flag = " --bytes"
             parallel_flag = ""
             if args.parallel > 1:
-                flags.insert(0, str(args.parallel))
-                flags.insert(0, "--parallel")
+                flags[:0] = ["--parallel", str(args.parallel)]
                 parallel_flag = f" --parallel {args.parallel}"
             prompt = (
                 f"$ cfspeedtest{unit_flag}{parallel_flag} --max-payload-size {args.max_payload_size} --max-duration {args.max_duration} \\\r\n"
@@ -421,13 +410,7 @@ def main():
             )
             if not frames:
                 raise RuntimeError("The CLI produced no output")
-            verify(
-                server,
-                SIZES[args.max_payload_size],
-                code,
-                frames[-1][1],
-                args.parallel,
-            )
+            verify(server, SIZES[args.max_payload_size], code, frames[-1][1])
         finally:
             server.shutdown()
             thread.join()

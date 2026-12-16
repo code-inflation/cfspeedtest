@@ -32,8 +32,6 @@ Options:
           Number of latency tests to run. Set to 0 to skip latency tests [default: 25]
   -m, --max-payload-size <MAX_PAYLOAD_SIZE>
           The max payload size in bytes to use [100k, 1m, 10m, 25m or 100m] [default: 25MB]
-      --parallel <PARALLEL>
-          Number of concurrent transfers per throughput sample (1 to 64). Each sample transfers the payload size for every stream [default: 1]
   -o, --output-format <OUTPUT_FORMAT>
           Set the output format [csv, json or json-pretty] > This silences all other output to stdout [default: StdOut]
   -v, --verbose
@@ -50,6 +48,8 @@ Options:
           Test upload speed only
       --generate-completion <COMPLETION>
           Generate shell completion script for the specified shell [possible values: bash, elvish, fish, powershell, zsh]
+      --parallel <PARALLEL>
+          Number of concurrent transfers per throughput sample (1 to 64). Each stream transfers the full payload [default: 1]
       --bytes
           Show human-readable throughput in MB/s instead of Mbit/s
       --server <SERVER>
@@ -106,15 +106,17 @@ Downloads must deliver exactly the requested number of bytes without body-read e
 
 ### Parallel streams
 
-By default each sample is one request on one connection, which matches speed.cloudflare.com. A single TCP connection can be limited by congestion control and receive-window size below the capacity of a fast or high-latency link, so the measured throughput is a floor rather than a ceiling.
-
-Use `--parallel <N>` to run `N` concurrent transfers per sample. The payload size is per stream. One sample is the aggregate throughput of the batch: the total bytes of the `N` streams divided by the batch wall clock, from launch to the last transfer completing (response headers for uploads, the full body for downloads). The batch counts as a sample only when every stream succeeds. Attempts and skipped counts are per batch. If any stream fails, one error is recorded per failed stream. The whole batch is retried for retryable failures; a non-retryable failure abandons that payload. Latency probes remain sequential.
+By default, each throughput sample uses one request. A single TCP connection may not fill a fast or high-latency link. Use `--parallel <N>` to run 1 to 64 transfers together for each download and upload sample. Latency probes stay sequential.
 
 ```sh
-cfspeedtest --parallel 8 --max-duration 30
+cfspeedtest --parallel 8 -n 3 --max-payload-size 1m
 ```
 
-`--parallel` applies to download and upload measurements. It defaults to `1`, which preserves the default measurement behavior. Because each sample transfers `N` times the payload, use `-n` or `--max-duration` to bound the total data when raising it. Parallel uploads share one payload buffer in memory instead of allocating one per stream.
+**The payload size is per stream.** With eight streams, each 1 MB sample transfers 8 MB. The example above runs three samples at both 100 KB and 1 MB in both directions, for 52.8 MB of payload before retries. Use `-n` and `--max-payload-size` to limit data use. `--max-duration` limits time, not bytes. Parallel uploads share one payload buffer in memory.
+
+Throughput is the total payload bytes divided by the elapsed time from the synchronized start to the last transfer finishing. Download timing includes the full body. Upload timing ends at response headers, but the response body must still be read successfully.
+
+A batch counts as one sample only if every stream succeeds. Attempts and skipped counts are per batch, while the error history records each failed stream. Retryable failures repeat the whole batch. A non-retryable failure on any stream ends testing for that payload.
 
 For Rust callers, `SpeedTestCLIOptions` and the existing entry points remain sequential. Use `speed_test_with_transfer_streams(client, options, config, throughput_unit, TransferStreams::new(n).expect("1 to 64 streams"))` to select a stream count.
 

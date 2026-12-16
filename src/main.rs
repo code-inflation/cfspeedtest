@@ -20,7 +20,8 @@ use std::time::Duration;
 struct CliOptions {
     #[command(flatten)]
     options: SpeedTestCLIOptions,
-    /// Number of concurrent transfers per throughput sample (1 to 64)
+    /// Number of concurrent transfers per throughput sample (1 to 64).
+    /// Each stream transfers the full payload
     #[arg(long, default_value = "1", value_parser = parse_transfer_streams)]
     parallel: TransferStreams,
     /// Show human-readable throughput in MB/s instead of Mbit/s
