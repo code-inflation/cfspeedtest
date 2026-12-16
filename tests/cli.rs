@@ -644,51 +644,32 @@ fn parallel_rejects_zero_and_out_of_range_values() {
 }
 
 #[test]
-fn parallel_streams_overlap_and_aggregate_throughput() {
-    // Each 100 KB response waits 300 ms before its body. Three parallel
-    // streams finish in one delay instead of three, and the sample reports
-    // total bytes over that wall clock rather than the per-stream rate.
-    let server = Server::new(|path| {
+fn parallel_streams_overlap_across_repeated_batches() {
+    // Withhold every response until all three requests have arrived. The CLI
+    // watchdog catches a serialized batch without comparing wall-clock rates.
+    let peers = Arc::new(std::sync::Barrier::new(3));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let server = Server::new(move |path| {
         let mut response = Response::normal(path);
-        if path.starts_with("/__down?bytes=100000") {
-            response.delay = Duration::from_millis(300);
+        if path == "/__down?bytes=100000" || path == "/__up" {
+            observed.fetch_add(1, Ordering::SeqCst);
+            response.wait_for_peers = Some(peers.clone());
         }
         response
     });
-    let single = {
-        let start = Instant::now();
-        let output = run_piped(&server, &["-n", "1"]);
-        assert_eq!(output.status.code(), Some(0));
-        let elapsed = start.elapsed();
+    for args in [
+        &["--parallel", "3", "-n", "2"][..],
+        &["--parallel", "3", "-n", "2", "--upload-only"],
+    ] {
+        let output = run_piped(&server, args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = json(&output);
-        let avg = report["speed_measurements"][0]["avg"].as_f64().unwrap();
-        (elapsed, avg)
-    };
-    let parallel = {
-        let start = Instant::now();
-        let output = run_piped(&server, &["--parallel", "3"]);
-        assert_eq!(output.status.code(), Some(0));
-        let elapsed = start.elapsed();
-        let report = json(&output);
-        let avg = report["speed_measurements"][0]["avg"].as_f64().unwrap();
-        (elapsed, avg)
-    };
-    // Three overlapping 300 ms transfers must not take three seconds' worth of
-    // sequential delay (CI machines are slow, so allow a generous margin).
-    assert!(
-        parallel.0 < single.0 + Duration::from_millis(350),
-        "parallel took {:?}, single took {:?}",
-        parallel.0,
-        single.0
-    );
-    // Aggregate throughput is close to three single streams, allowing for
-    // noise from thread startup and the local loopback.
-    assert!(
-        parallel.1 > single.1 * 2.0,
-        "parallel avg {} vs single avg {}",
-        parallel.1,
-        single.1
-    );
+        let stats = &report["speed_measurements"][0];
+        assert_eq!(stats["attempts"], 2);
+        assert_eq!(stats["successes"], 2);
+        assert_eq!(requests.swap(0, Ordering::SeqCst), 6);
+    }
 }
 
 #[test]
@@ -782,7 +763,7 @@ fn parallel_upload_can_replay_body_on_redirect() {
 
 #[test]
 fn parallel_batch_failure_counts_each_stream_and_retries() {
-    // Two of the three streams in the first batch returns 429; the batch is
+    // Two of the three streams in the first batch return 429; the batch is
     // not a sample, every failed stream is reported, and the retry succeeds.
     let requests = Arc::new(AtomicUsize::new(0));
     let observed = requests.clone();

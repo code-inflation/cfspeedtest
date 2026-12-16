@@ -2,8 +2,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -12,6 +11,7 @@ pub struct Response {
     pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
     pub delay: Duration,
+    pub wait_for_peers: Option<Arc<Barrier>>,
     pub disconnect: bool,
     pub declared_length: Option<usize>,
 }
@@ -23,6 +23,7 @@ impl Response {
             body: body.into(),
             headers: vec![],
             delay: Duration::ZERO,
+            wait_for_peers: None,
             disconnect: false,
             declared_length: None,
         }
@@ -77,6 +78,9 @@ impl Server {
                             };
                             let responded_early = early.is_some();
                             let response = early.unwrap_or_else(|| handler.lock().unwrap()(&path));
+                            if let Some(peers) = response.wait_for_peers {
+                                peers.wait();
+                            }
                             if response.disconnect {
                                 return;
                             }
