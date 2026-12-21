@@ -1197,6 +1197,10 @@ mod tests {
                         );
                         let mut delay_before_body = Duration::ZERO;
                         for (header, value) in &response.headers {
+                            if header.eq_ignore_ascii_case("X-Test-Header-Delay-Ms") {
+                                thread::sleep(Duration::from_millis(value.parse().unwrap()));
+                                continue;
+                            }
                             if header.eq_ignore_ascii_case("X-Test-Delay-Ms") {
                                 if let Ok(ms) = value.parse::<u64>() {
                                     delay_before_body = Duration::from_millis(ms);
@@ -1930,6 +1934,46 @@ mod tests {
             "✓ Metadata integration test passed: ip={}, colo={}, country={}",
             metadata.ip, metadata.colo, metadata.country
         );
+    }
+
+    #[test]
+    fn cloudflare_timing_subtracts_edge_and_worker_once() {
+        let header = r#"cfSpeedEdge;dur=3, cfSpeedWorker;dur=26, cfL4;desc="?proto=TCP&rtt=12000""#;
+        assert_eq!(parse_latency_from_server_timing(header, 50.0), Some(21.0));
+    }
+
+    #[test]
+    fn cloudflare_timing_uses_all_header_lines_for_latency_and_download() {
+        let response = MockHttpResponse {
+            status_code: 200,
+            reason: "OK",
+            headers: vec![
+                ("X-Test-Header-Delay-Ms", "200"),
+                ("Server-Timing", "cfSpeedEdge;dur=90"),
+                ("server-timing", "cfSpeedWorker;dur=110"),
+                ("Server-Timing", r#"cfL4;desc="?proto=TCP&rtt=500000""#),
+            ],
+            body: "",
+        };
+        let mut download = response.clone();
+        download.headers.push(("X-Test-Delay-Ms", "50"));
+        download.body = "data";
+        let (url, _, server) = spawn_mock_http_server(vec![response, download]);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let latency = test_latency_request(&client, &url, None).unwrap();
+        let result = test_download_with_base_url(&client, 4, OutputFormat::None, &url);
+        server.join().unwrap();
+        let SampleOutcome::Success {
+            duration, mbits, ..
+        } = result
+        else {
+            panic!("unexpected download result: {result:?}");
+        };
+        assert!(
+            latency < 90.0 && (50..140).contains(&duration.as_millis()),
+            "latency: {latency} ms, download: {duration:?}"
+        );
+        assert_eq!(mbits, 32.0 / 1_000_000.0 / duration.as_secs_f64());
     }
 
     #[test]
