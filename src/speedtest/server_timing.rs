@@ -3,8 +3,10 @@ use reqwest::header::HeaderMap;
 use std::{sync::LazyLock, time::Duration};
 
 static DURATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:(cfReq(?:uest)?Dur(?:ation)?)|cfSpeed[a-z]*);\s*dur=([0-9.]+)\s*(?:;|$)")
-        .unwrap()
+    Regex::new(
+        r"(?i)^(?:(cf(?:Request|Req)(?:Duration|Dur))|cfSpeed[a-z]*);\s*dur=([0-9.]+)\s*(?:;|$)",
+    )
+    .unwrap()
 });
 static RTT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[?&]rtt=([0-9]+)(?:[&"]|$)"#).unwrap());
@@ -118,7 +120,12 @@ mod tests {
 
     #[test]
     fn legacy_total_takes_precedence_over_components() {
-        for name in ["cfRequestDuration", "cfReqDur"] {
+        for name in [
+            "cfRequestDuration",
+            "cfReqDur",
+            "cfReqDuration",
+            "cfRequestDur",
+        ] {
             let total = format!("{name}; dur=4.5");
             let timing = ServerTiming::parse(["cfSpeedEdge;dur=3", &total]);
             assert_eq!(timing.processing, Some(Duration::from_micros(4500)));
