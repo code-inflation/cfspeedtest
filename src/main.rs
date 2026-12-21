@@ -2,7 +2,7 @@ mod diagnostics;
 
 use cfspeedtest::measurements::ThroughputUnit;
 use cfspeedtest::run::RunConfig;
-use cfspeedtest::speedtest::speed_test_with_config_and_unit;
+use cfspeedtest::speedtest::run_cli;
 use cfspeedtest::stdout;
 use cfspeedtest::{OutputFormat, SpeedTestCLIOptions};
 use clap::error::ErrorKind;
@@ -101,9 +101,10 @@ fn main() -> ExitCode {
         return command_exit_code(0);
     }
 
-    let client = match reqwest::blocking::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::none())
         .local_address(local_address)
         .build()
     {
@@ -132,7 +133,13 @@ fn main() -> ExitCode {
     if human_output {
         stdout::write(|stdout| writeln!(stdout, "Starting Cloudflare speed test"));
     }
-    let report = speed_test_with_config_and_unit(client, options, config, throughput_unit);
+    let report = match run_cli(client, options, config, throughput_unit) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("Failed to start HTTP runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     if human_output {
         // Diagnostics are best-effort and do not change the run's exit status.
         let _ = diagnostics::write_human(&report, io::stderr().lock());

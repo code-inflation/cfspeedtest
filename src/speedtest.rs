@@ -1,4 +1,5 @@
 mod server_timing;
+mod transport;
 
 use crate::measurements::format_bytes;
 use crate::measurements::log_measurements;
@@ -24,6 +25,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
+use transport::{CliClient, Probe, Transport};
 
 const BASE_URL: &str = "https://speed.cloudflare.com";
 const DOWNLOAD_URL: &str = "__down?bytes=";
@@ -135,10 +137,37 @@ pub fn speed_test_with_config_and_unit(
     config: RunConfig,
     throughput_unit: ThroughputUnit,
 ) -> SpeedTestReport {
+    run(&client, options, config, throughput_unit)
+}
+
+#[doc(hidden)]
+pub fn run_cli(
+    client: reqwest::Client,
+    options: SpeedTestCLIOptions,
+    config: RunConfig,
+    throughput_unit: ThroughputUnit,
+) -> io::Result<SpeedTestReport> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(run(
+        &CliClient { client, runtime },
+        options,
+        config,
+        throughput_unit,
+    ))
+}
+
+fn run(
+    client: &impl Transport,
+    options: SpeedTestCLIOptions,
+    config: RunConfig,
+    throughput_unit: ThroughputUnit,
+) -> SpeedTestReport {
     let mut control = RunControl::new(config);
     let base_url = control.config.base_url.trim_end_matches('/').to_string();
     let metadata = if let Some(timeout) = control.request_timeout() {
-        match fetch_metadata_request(&client, &base_url, Some(timeout)) {
+        match fetch_metadata_request(client, &base_url, Some(timeout)) {
             Ok(metadata) => Some(metadata),
             Err(error) => {
                 control.record("metadata", None, error);
@@ -154,7 +183,7 @@ pub fn speed_test_with_config_and_unit(
         }
     }
     let latency = run_latency_with_control(
-        &client,
+        client,
         options.nr_latency_tests,
         options.output_format,
         &mut control,
@@ -180,7 +209,7 @@ pub fn speed_test_with_config_and_unit(
     ] {
         if enabled {
             let (samples, attempts) = run_tests_with_control(
-                &client,
+                client,
                 test_type,
                 payload_sizes.clone(),
                 retry_options,
@@ -267,7 +296,7 @@ pub fn run_latency_report(
 }
 
 fn run_latency_with_control(
-    client: &Client,
+    client: &impl Transport,
     nr_latency_tests: u32,
     output_format: OutputFormat,
     control: &mut RunControl,
@@ -313,42 +342,35 @@ pub fn try_test_latency(client: &Client) -> Result<f64, MeasurementError> {
 }
 
 fn test_latency_request(
-    client: &Client,
+    client: &impl Transport,
     base_url: &str,
     timeout: Option<Duration>,
 ) -> Result<f64, MeasurementError> {
     let url = format!("{base_url}/{DOWNLOAD_URL}0");
-    let mut request = client.get(url);
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
-    }
-    let start = Instant::now();
-    let mut response = request.send()?.error_for_status()?;
-    let time_to_headers = start.elapsed();
-    let status_code = response.status().as_u16();
+    let response = client.transfer(&url, Probe::Latency, timeout)?;
+    let time_to_headers = response.time_to_headers;
+    let status_code = response.status.as_u16();
     if status_code != 200 {
         return Err(MeasurementError {
             status_code: Some(status_code),
             reason: "unexpected latency response status".into(),
         });
     }
-    let received =
-        std::io::copy(&mut response, &mut std::io::sink()).map_err(|error| MeasurementError {
-            status_code: Some(status_code),
-            reason: format!("failed to read latency body: {error}"),
-        })?;
+    let received = response.received.map_err(|error| MeasurementError {
+        status_code: Some(status_code),
+        reason: format!("failed to read latency body: {error}"),
+    })?;
     if received != 0 {
         return Err(MeasurementError {
             status_code: Some(status_code),
             reason: format!("expected empty latency body, received {received} bytes"),
         });
     }
-    if let Some(latency) =
-        ServerTiming::from_headers(response.headers()).latency_ms(time_to_headers)
+    if let Some(latency) = ServerTiming::from_headers(&response.headers).latency_ms(time_to_headers)
     {
         return Ok(latency);
     }
-    if response.headers().contains_key("server-timing") {
+    if response.headers.contains_key("server-timing") {
         if !WARNED_UNKNOWN_HEADER.swap(true, Ordering::Relaxed) {
             log::warn!("Server-Timing header format not recognized, falling back to raw RTT");
         }
@@ -496,7 +518,7 @@ fn run_tests_with_sleep<S: Fn(Duration)>(
 }
 
 fn run_tests_with_control<S: Fn(Duration)>(
-    client: &Client,
+    client: &impl Transport,
     test_type: TestType,
     payload_sizes: Vec<usize>,
     options: RetryRunOptions,
@@ -698,6 +720,9 @@ fn run_tests_with_control<S: Fn(Duration)>(
 
 /// Measure one upload of exactly `payload_size_bytes` bytes without retries.
 /// Returns throughput in Mbit/s, or `NaN` if the transfer fails.
+///
+/// Use a client with redirects disabled. A response from a different final
+/// URL invalidates the sample even when the supplied client follows redirects.
 pub fn test_upload(client: &Client, payload_size_bytes: usize, output_format: OutputFormat) -> f64 {
     match test_upload_with_base_url(client, payload_size_bytes, output_format, BASE_URL) {
         SampleOutcome::Success { mbits, .. } => mbits,
@@ -728,21 +753,15 @@ fn test_upload_with_base_url(
 }
 
 fn test_upload_request(
-    client: &Client,
+    client: &impl Transport,
     payload_size_bytes: usize,
     output_format: OutputFormat,
     base_url: &str,
     timeout: Option<Duration>,
 ) -> SampleOutcome {
     let url = format!("{base_url}/{UPLOAD_URL}");
-    let payload: Vec<u8> = vec![1; payload_size_bytes];
-    let mut req_builder = client.post(&url).body(payload);
-    if let Some(timeout) = timeout {
-        req_builder = req_builder.timeout(timeout);
-    }
-
     let start = Instant::now();
-    let mut response = match req_builder.send() {
+    let response = match client.transfer(&url, Probe::Upload(payload_size_bytes), timeout) {
         Ok(response) => response,
         Err(error) => {
             let duration = start.elapsed();
@@ -765,12 +784,9 @@ fn test_upload_request(
         }
     };
 
-    let status_code = response.status();
-    let retry_after = parse_retry_after(response.headers().get(RETRY_AFTER));
-    // Measure upload duration once response headers are available.
-    let duration = start.elapsed();
-    // Validate completion after timing so response download time does not skew upload speed.
-    let body_result = std::io::copy(&mut response, &mut std::io::sink());
+    let status_code = response.status;
+    let retry_after = parse_retry_after(response.headers.get(RETRY_AFTER));
+    let duration = response.time_to_headers;
     if !status_code.is_success() {
         if output_format == OutputFormat::StdOut {
             print_skipped_sample(duration, status_code, payload_size_bytes);
@@ -791,7 +807,14 @@ fn test_upload_request(
         };
     }
 
-    if let Err(error) = body_result {
+    if let Some(reason) = response.upload_error {
+        return SampleOutcome::Failed {
+            duration,
+            status_code: Some(status_code),
+            reason: reason.into(),
+        };
+    }
+    if let Err(error) = response.received {
         return SampleOutcome::RetryableFailure {
             duration,
             status_code: Some(status_code),
@@ -827,20 +850,15 @@ fn test_download_with_base_url(
 }
 
 fn test_download_request(
-    client: &Client,
+    client: &impl Transport,
     payload_size_bytes: usize,
     output_format: OutputFormat,
     base_url: &str,
     timeout: Option<Duration>,
 ) -> SampleOutcome {
     let url = format!("{base_url}/{DOWNLOAD_URL}{payload_size_bytes}");
-    let mut req_builder = client.get(&url);
-    if let Some(timeout) = timeout {
-        req_builder = req_builder.timeout(timeout);
-    }
-
     let start = Instant::now();
-    let mut response = match req_builder.send() {
+    let response = match client.transfer(&url, Probe::Download, timeout) {
         Ok(response) => response,
         Err(error) => {
             let duration = start.elapsed();
@@ -863,16 +881,14 @@ fn test_download_request(
         }
     };
 
-    let time_to_headers = start.elapsed();
-    let status_code = response.status();
-    // Retain body errors and byte counts: a successful status alone is not a sample.
-    let body_result = std::io::copy(&mut response, &mut std::io::sink());
-    let duration = start.elapsed();
+    let time_to_headers = response.time_to_headers;
+    let status_code = response.status;
+    let duration = response.elapsed;
     if !status_code.is_success() {
         if output_format == OutputFormat::StdOut {
             print_skipped_sample(duration, status_code, payload_size_bytes);
         }
-        let retry_after = parse_retry_after(response.headers().get(RETRY_AFTER));
+        let retry_after = parse_retry_after(response.headers.get(RETRY_AFTER));
         return if is_retryable_status(status_code) {
             SampleOutcome::RetryableFailure {
                 duration,
@@ -889,7 +905,7 @@ fn test_download_request(
         };
     }
 
-    let received = match body_result {
+    let received = match response.received {
         Ok(received) => received,
         Err(error) => {
             return SampleOutcome::RetryableFailure {
@@ -910,7 +926,7 @@ fn test_download_request(
         };
     }
     let duration =
-        ServerTiming::from_headers(response.headers()).download_duration(time_to_headers, duration);
+        ServerTiming::from_headers(&response.headers).download_duration(time_to_headers, duration);
     let mbits = (received as f64 * 8.0 / 1_000_000.0) / duration.as_secs_f64();
     if !mbits.is_finite() || mbits <= 0.0 {
         return SampleOutcome::Failed {
@@ -1036,17 +1052,11 @@ pub fn fetch_metadata(client: &Client) -> Result<Metadata, MeasurementError> {
 }
 
 fn fetch_metadata_request(
-    client: &Client,
+    client: &impl Transport,
     base_url: &str,
     timeout: Option<Duration>,
 ) -> Result<Metadata, MeasurementError> {
-    let mut request = client.get(format!("{base_url}/cdn-cgi/trace"));
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
-    }
-    let response = request.send()?.error_for_status()?;
-    let status_code = response.status().as_u16();
-    let body = response.text()?;
+    let (status_code, body) = client.trace(&format!("{base_url}/cdn-cgi/trace"), timeout)?;
     let trace_data = parse_trace_response(&body);
     let ip = trace_data
         .get("ip")

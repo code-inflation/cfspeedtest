@@ -156,12 +156,14 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 name = "cfspeedtest"
 version = "2.3.2"
 dependencies = [
+ "bytes",
  "clap",
  "clap_complete",
  "console",
  "csv",
  "ctrlc",
  "env_logger",
+ "http-body",
  "httpdate",
  "indexmap",
  "indicatif",
@@ -172,6 +174,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "vt100",
 ]
 
