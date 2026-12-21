@@ -13,6 +13,7 @@ pub struct Response {
     pub delay: Duration,
     pub disconnect: bool,
     pub declared_length: Option<usize>,
+    pub reply_before_body: bool,
 }
 
 impl Response {
@@ -24,6 +25,7 @@ impl Response {
             delay: Duration::ZERO,
             disconnect: false,
             declared_length: None,
+            reply_before_body: false,
         }
     }
 
@@ -53,8 +55,16 @@ impl Server {
             while active.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        if let Some(path) = read_request(&mut stream) {
+                        if let Some((path, remaining)) = read_headers(&mut stream) {
                             let response = handler(&path);
+                            if !response.reply_before_body {
+                                let mut body = (&mut stream).take(remaining);
+                                if std::io::copy(&mut body, &mut std::io::sink()).ok()
+                                    != Some(remaining)
+                                {
+                                    continue;
+                                }
+                            }
                             if response.disconnect {
                                 continue;
                             }
@@ -76,6 +86,12 @@ impl Server {
                                 thread::sleep(Duration::from_millis(5));
                             }
                             let _ = stream.write_all(&response.body);
+                            if response.reply_before_body {
+                                // Half-close so the client sees the response before a reset
+                                // from closing a socket with unread request bytes.
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                                let _ = std::io::copy(&mut stream, &mut std::io::sink());
+                            }
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -137,7 +153,7 @@ pub fn finish(mut child: Child, timeout: Duration) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<String> {
+fn read_headers(stream: &mut TcpStream) -> Option<(String, u64)> {
     // On macOS, accepted sockets can inherit the listener's nonblocking mode.
     stream.set_nonblocking(false).unwrap();
     stream
@@ -161,14 +177,9 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
                 .filter_map(|l| l.split_once(':'))
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
                 .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
-            while bytes.len() < end + 4 + length {
-                let count = stream.read(&mut buf).ok()?;
-                if count == 0 {
-                    return None;
-                }
-                bytes.extend_from_slice(&buf[..count]);
-            }
-            return headers.split_whitespace().nth(1).map(str::to_owned);
+            let path = headers.split_whitespace().nth(1)?.to_owned();
+            let remaining = (end + 4 + length).saturating_sub(bytes.len());
+            return Some((path, remaining as u64));
         }
     }
 }

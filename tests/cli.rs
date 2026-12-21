@@ -338,6 +338,116 @@ fn deadline_bounds_body_reads() {
     assert_eq!(report["speed_measurements"][0]["successes"], 0);
 }
 
+fn redirecting_server() -> Server {
+    Server::new(|path| match path {
+        "/__up" => {
+            let mut redirect = Response::new(303, "");
+            redirect
+                .headers
+                .push(("Location".into(), "/landing".into()));
+            redirect
+        }
+        "/landing" => Response::new(200, "<html>Sign in</html>"),
+        _ => Response::normal(path),
+    })
+}
+
+#[test]
+fn upload_redirect_does_not_measure_the_landing_page() {
+    let output = run_piped(&redirecting_server(), &["--upload-only"]);
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(report["errors"][0]["status_code"], 303);
+    assert_eq!(report["speed_measurements"][0]["successes"], 0);
+}
+
+fn early_upload_server(status: u16) -> Server {
+    let uploads = AtomicUsize::new(0);
+    Server::new(move |path| {
+        if path != "/__up" {
+            return Response::normal(path);
+        }
+        // Accept the smaller uploads in full. Reply to the 25 MB request
+        // immediately, before the client can fit it in socket buffers.
+        if uploads.fetch_add(1, Ordering::SeqCst) < 3 {
+            return Response::new(200, "");
+        }
+        let mut response = Response::new(status, "");
+        response.reply_before_body = true;
+        if status == 429 {
+            response.headers.push(("Retry-After".into(), "60".into()));
+        }
+        response
+    })
+}
+
+fn early_upload_response(status: u16) -> Output {
+    run_piped(
+        &early_upload_server(status),
+        &["--upload-only", "-m", "25m", "--max-retry-wait", "1"],
+    )
+}
+
+#[test]
+fn upload_early_success_cannot_count_the_full_payload() {
+    let output = early_upload_response(200);
+    let report = json(&output);
+    let last = &report["speed_measurements"][3];
+    assert_eq!(last["payload_size"], 25_000_000);
+    assert_eq!(last["successes"], 0, "{last}");
+    assert!(last["avg"].is_null());
+    assert_eq!(report["errors"][0]["status_code"], 200);
+    assert_eq!(report["errors"][0]["payload_size"], 25_000_000);
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn upload_early_rate_limit_keeps_status_and_retry_after() {
+    let output = early_upload_response(429);
+    let report = json(&output);
+    assert_eq!(report["errors"][0]["status_code"], 429, "{report}");
+    assert_eq!(report["stop_reason"], "retry_budget");
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn blocking_library_rejects_incomplete_and_redirected_uploads() {
+    use cfspeedtest::{
+        run::RunConfig, speedtest::speed_test_with_config, OutputFormat, SpeedTestCLIOptions,
+    };
+    use clap::Parser;
+
+    for (server, size, expected) in [
+        (redirecting_server(), "100k", 0),
+        (early_upload_server(200), "25m", 3),
+    ] {
+        let mut options = SpeedTestCLIOptions::parse_from([
+            "cfspeedtest",
+            "--upload-only",
+            "--nr-latency-tests",
+            "0",
+            "-n",
+            "1",
+            "-m",
+            size,
+        ]);
+        options.output_format = OutputFormat::None;
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let config = RunConfig {
+            base_url: server.url.clone(),
+            max_duration: Duration::from_secs(5),
+            ..RunConfig::default()
+        };
+        let report = speed_test_with_config(client, options, config);
+        assert_eq!(report.measurements.len(), expected, "{size}");
+        assert_eq!(report.errors.len(), 1, "{size}");
+        assert_eq!(report.payload_attempt_stats.last().unwrap().successes, 0);
+    }
+}
+
 #[test]
 fn upload_body_timeout_is_not_success() {
     let server = Server::new(|path| {

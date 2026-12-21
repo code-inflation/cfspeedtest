@@ -104,7 +104,9 @@ Metadata is optional: an unavailable or invalid trace response is reported as an
 
 JSON includes `status`, `stop_reason` (`deadline`, `retry_budget`, `cancelled`, or null), and structured `errors` with stage, payload size, HTTP status when available, and reason. Missing metadata is null. `latency_measurement` is always present and includes `status`, `attempts`, `successes`, `target_samples`, and `errors`. Its summary values are null when no valid samples exist; human output uses N/A. `--nr-latency-tests 0` explicitly disables latency testing. CSV retains its throughput-only columns; use the exit code and stderr to detect failures, or JSON for the full outcome.
 
-Downloads must deliver exactly the requested number of bytes without body-read errors. Upload response-body errors also invalidate the sample, while upload timing still stops at response headers. Quartiles use the median of each half, excluding the middle observation for odd sample counts; a singleton uses that observation for every summary statistic.
+Downloads must deliver exactly the requested number of bytes without body-read errors. The CLI does not follow redirects. It rejects an upload if the server replies before the HTTP client has consumed the full request body or if reading the response body fails. The upload endpoint must read the whole request before replying. The client alone cannot verify how many bytes the server application read.
+
+Quartiles use the median of each half, excluding the middle observation for odd sample counts. A singleton uses that observation for every summary statistic.
 
 `--server <URL>` selects a compatible service exposing `/cdn-cgi/trace`, `/__down?bytes=...`, and `/__up`. It defaults to `https://speed.cloudflare.com` and also supports local HTTP fixtures for testing.
 
@@ -115,6 +117,8 @@ Downloads must deliver exactly the requested number of bytes without body-read e
 `run_latency_report` and `try_test_latency` provide explicit latency outcomes. `fetch_metadata` returns `MeasurementError` for invalid metadata as well as HTTP/transport errors.
 
 For throughput only, `test_upload` and `test_download` each attempt one transfer of the requested size and return NaN on failure. `run_tests_with_retries` tests one direction over caller-selected payload sizes and returns samples and attempt counts, without fetching metadata or measuring latency.
+
+For uploads, configure the supplied blocking client with `.redirect(reqwest::redirect::Policy::none())`. A changed final URL invalidates the sample. If a server rejects a request while the blocking client is still sending it, reqwest can return a body error before exposing the HTTP status and retry headers.
 
 **Library API changes in 2.4.0:** `speed_test`, `run_latency_test`, `test_latency`, `run_tests`, and `progress::print_progress` are deprecated, with removal planned for 3.0. See each function’s rustdoc for migration guidance. The CLI is unchanged.
 
