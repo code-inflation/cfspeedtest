@@ -1,3 +1,5 @@
+mod server_timing;
+
 use crate::measurements::format_bytes;
 use crate::measurements::log_measurements;
 use crate::measurements::Measurement;
@@ -13,25 +15,19 @@ use crate::OutputFormat;
 use crate::SpeedTestCLIOptions;
 use jiff::ZonedDateTime;
 use log;
-use regex::Regex;
 use reqwest::{blocking::Client, header::RETRY_AFTER, StatusCode};
 use serde::Serialize;
+use server_timing::ServerTiming;
 use std::{
     fmt::Display,
     io::{self, IsTerminal},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        LazyLock,
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
 const BASE_URL: &str = "https://speed.cloudflare.com";
 const DOWNLOAD_URL: &str = "__down?bytes=";
 const UPLOAD_URL: &str = "__up";
-static RE_CF_REQUEST_DURATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"cfRequestDuration;dur=([\d.]+)").unwrap());
-static RE_CFL4_RTT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[?&]rtt=(\d+)").unwrap());
 static WARNED_NO_HEADER: AtomicBool = AtomicBool::new(false);
 static WARNED_UNKNOWN_HEADER: AtomicBool = AtomicBool::new(false);
 const TIME_THRESHOLD: Duration = Duration::from_secs(5);
@@ -311,35 +307,6 @@ fn run_latency_with_control(
     report
 }
 
-// Parse latency from a Server-Timing header value. Supports the legacy
-// cfRequestDuration format and the newer cfL4 format. Returns None if
-// the header doesn't match either.
-fn parse_latency_from_server_timing(header: &str, total_ms: f64) -> Option<f64> {
-    // Legacy: cfRequestDuration;dur=<milliseconds>
-    if let Some(caps) = RE_CF_REQUEST_DURATION.captures(header) {
-        if let Some(dur_match) = caps.get(1) {
-            if let Ok(server_duration) = dur_match.as_str().parse::<f64>() {
-                let latency = total_ms - server_duration;
-                return Some(if latency < 0.0 { 0.0 } else { latency });
-            }
-        }
-    }
-
-    // Current: cfL4;desc="?...&rtt=<microseconds>&..."
-    // [?&] anchor prevents matching min_rtt= or rtt_var=
-    if header.contains("cfL4") {
-        if let Some(caps) = RE_CFL4_RTT.captures(header) {
-            if let Some(rtt_match) = caps.get(1) {
-                if let Ok(rtt_us) = rtt_match.as_str().parse::<f64>() {
-                    return Some(rtt_us / 1_000.0);
-                }
-            }
-        }
-    }
-
-    None
-}
-
 /// Measure one valid latency response, retaining the cause of a failed measurement.
 pub fn try_test_latency(client: &Client) -> Result<f64, MeasurementError> {
     test_latency_request(client, BASE_URL, None)
@@ -357,6 +324,7 @@ fn test_latency_request(
     }
     let start = Instant::now();
     let mut response = request.send()?.error_for_status()?;
+    let time_to_headers = start.elapsed();
     let status_code = response.status().as_u16();
     if status_code != 200 {
         return Err(MeasurementError {
@@ -375,28 +343,19 @@ fn test_latency_request(
             reason: format!("expected empty latency body, received {received} bytes"),
         });
     }
-    let total_ms = start.elapsed().as_secs_f64() * 1_000.0;
-    let server_timing = response
-        .headers()
-        .get("Server-Timing")
-        .and_then(|v| v.to_str().ok());
-    if let Some(header) = server_timing {
-        if let Some(latency) = parse_latency_from_server_timing(header, total_ms) {
-            if latency.is_finite() && latency >= 0.0 {
-                return Ok(latency);
-            }
-            return Err(MeasurementError {
-                status_code: Some(status_code),
-                reason: "non-finite latency in Server-Timing".into(),
-            });
-        }
+    if let Some(latency) =
+        ServerTiming::from_headers(response.headers()).latency_ms(time_to_headers)
+    {
+        return Ok(latency);
+    }
+    if response.headers().contains_key("server-timing") {
         if !WARNED_UNKNOWN_HEADER.swap(true, Ordering::Relaxed) {
             log::warn!("Server-Timing header format not recognized, falling back to raw RTT");
         }
     } else if !WARNED_NO_HEADER.swap(true, Ordering::Relaxed) {
         log::warn!("No Server-Timing header in response, falling back to raw RTT");
     }
-    Ok(total_ms)
+    Ok(time_to_headers.as_secs_f64() * 1_000.0)
 }
 
 /// Compatibility wrapper. Returns NaN on failure; prefer `try_test_latency`.
@@ -904,6 +863,7 @@ fn test_download_request(
         }
     };
 
+    let time_to_headers = start.elapsed();
     let status_code = response.status();
     // Retain body errors and byte counts: a successful status alone is not a sample.
     let body_result = std::io::copy(&mut response, &mut std::io::sink());
@@ -949,6 +909,8 @@ fn test_download_request(
             ),
         };
     }
+    let duration =
+        ServerTiming::from_headers(response.headers()).download_duration(time_to_headers, duration);
     let mbits = (received as f64 * 8.0 / 1_000_000.0) / duration.as_secs_f64();
     if !mbits.is_finite() || mbits <= 0.0 {
         return SampleOutcome::Failed {
@@ -1936,6 +1898,10 @@ mod tests {
         );
     }
 
+    fn parse_latency_from_server_timing(header: &str, total_ms: f64) -> Option<f64> {
+        ServerTiming::parse([header]).latency_ms(Duration::from_secs_f64(total_ms / 1_000.0))
+    }
+
     #[test]
     fn cloudflare_timing_subtracts_edge_and_worker_once() {
         let header = r#"cfSpeedEdge;dur=3, cfSpeedWorker;dur=26, cfL4;desc="?proto=TCP&rtt=12000""#;
@@ -1960,8 +1926,12 @@ mod tests {
         download.body = "data";
         let (url, _, server) = spawn_mock_http_server(vec![response, download]);
         let client = Client::builder().no_proxy().build().unwrap();
+        let start = Instant::now();
         let latency = test_latency_request(&client, &url, None).unwrap();
+        let latency_wall_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let start = Instant::now();
         let result = test_download_with_base_url(&client, 4, OutputFormat::None, &url);
+        let download_wall = start.elapsed();
         server.join().unwrap();
         let SampleOutcome::Success {
             duration, mbits, ..
@@ -1970,7 +1940,9 @@ mod tests {
             panic!("unexpected download result: {result:?}");
         };
         assert!(
-            latency < 90.0 && (50..140).contains(&duration.as_millis()),
+            latency_wall_ms - latency >= 199.0
+                && download_wall >= duration + Duration::from_millis(200)
+                && duration >= Duration::from_millis(50),
             "latency: {latency} ms, download: {duration:?}"
         );
         assert_eq!(mbits, 32.0 / 1_000_000.0 / duration.as_secs_f64());

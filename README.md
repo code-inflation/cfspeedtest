@@ -74,6 +74,12 @@ By default, cfspeedtest reports throughput in decimal megabits per second (`Mbit
 
 CSV, JSON, and JSON-pretty always report throughput in `Mbit/s` and do not support `--bytes`.
 
+### How timing works
+
+Latency measures the time to receive the response headers for an empty download, minus the server's processing time. The client reads all `Server-Timing` fields and uses the reported request duration or the sum of Cloudflare's `cfSpeed` stages. If neither is available, it uses the `cfL4` round-trip time when present, then falls back to the elapsed request time.
+
+Downloads include the time to receive the full payload. The client subtracts server processing time only when it is shorter than the wait for response headers. Upload timing ends when the response headers arrive.
+
 ### Run limits and failures
 
 Runs have a shared 120-second measurement deadline and a 30-second cumulative retry-wait budget by default. Both limits cover the entire run, including metadata, latency, and both transfer directions. Each request is limited to the smaller of 30 seconds and the remaining run time.
