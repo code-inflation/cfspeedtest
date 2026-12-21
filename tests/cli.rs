@@ -264,6 +264,25 @@ fn success_and_disabled_latency_are_explicit() {
 }
 
 #[test]
+fn latency_finds_cfl4_after_unrelated_timing_fields() {
+    let server = Server::new(|path| {
+        let mut response = Response::normal(path);
+        if path == "/__down?bytes=0" {
+            response.headers = vec![
+                ("Server-Timing".into(), "other;dur=42".into()),
+                (
+                    "Server-Timing".into(),
+                    r#"cfL4;desc="?proto=TCP&rtt=12000""#.into(),
+                ),
+            ];
+        }
+        response
+    });
+    let report = json(&run_piped(&server, &["--nr-latency-tests", "1"]));
+    assert_eq!(report["latency_measurement"]["avg_latency_ms"], 12.0);
+}
+
+#[test]
 fn valid_zero_latency_is_preserved() {
     let server = Server::new(|path| {
         let mut response = Response::normal(path);
